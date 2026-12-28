@@ -506,7 +506,7 @@ function dechunk(buf: Buffer): { data: Buffer; rest: Buffer; ended: boolean } {
       throw new Error("bad chunk size");
     }
     // As Rust's `str::trim`, which keeps a byte order mark that JavaScript's removes.
-    const hex = sizeText.split(";")[0]!.replace(/^[^\S\uFEFF]+|[^\S\uFEFF]+$/g, "");
+    const hex = sizeText.split(";")[0]!.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
     // As Rust's `usize::from_str_radix`: hex digits, with an optional leading `+`.
     const size = /^\+?[0-9a-fA-F]+$/.test(hex) ? Number.parseInt(hex, 16) : Number.NaN;
     if (!Number.isSafeInteger(size)) throw new Error(`bad chunk size ${JSON.stringify(sizeText)}`);
