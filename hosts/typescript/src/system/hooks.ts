@@ -3302,8 +3302,9 @@ function wrapFs(fs: Mod): void {
   const openAsBlob = fs["openAsBlob"];
   if (typeof openAsBlob === "function") {
     fs["openAsBlob"] = keepProps(function (this: unknown, ...args: unknown[]) {
-      const opened = () => (openAsBlob as AnyFn).apply(this, args) as Promise<Blob>;
-      return gateLocalIo(opLabel("fs.openAsBlob", args[0]), opened).then((blob) => trackBlob(blob, String(args[0])));
+      // Node checks the file in the call itself, and throws there: only the promise is held.
+      const opened = (openAsBlob as AnyFn).apply(this, args) as Promise<Blob>;
+      return gateLocalIo(opLabel("fs.openAsBlob", args[0]), () => opened).then((blob) => trackBlob(blob, String(args[0])));
     }, openAsBlob as AnyFn);
   }
   const s = state();

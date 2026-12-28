@@ -129,6 +129,19 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
       await Promise.all([read("file", blob), read("slice", blob.slice(1)), read("made", new Blob([blob, "!"]))]);
       return order;
     },
+    "blob open": async () => {
+      let missing = "returned";
+      try {
+        fs.openAsBlob(`${file}.missing`).catch(() => {});
+      } catch {
+        missing = "threw";
+      }
+      await writeFile(file, "kept");
+      const opening = fs.openAsBlob(file);
+      fs.writeFileSync(file, "kept, then changed");
+      const changed = await (await opening).text().catch((err: Error) => err.name);
+      return { missing, changed };
+    },
     ws: () => {
       const required = require("ws") as typeof WebSocketDefault & { WebSocketServer: unknown };
       const socket = new WsWebSocket(`${ctx.urls["server"]!.replace(/^http/, "ws")}/live`);

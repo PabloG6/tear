@@ -150,6 +150,18 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(await h.stderr).toBe("");
   });
 
+  test("fs.openAsBlob checks the file when it's called, as on real Node, under --schedule too", async () => {
+    const h = probes();
+    for (const schedules of [{}, { runtime: { strategy: "random" as const, seed: 1n } }]) {
+      okay(await h.open());
+      const r = okay(await h.send({ op: "act", node: "solo", nowNs: T, action: { probe: "blob open" }, schedules }));
+      expect(r.result).toEqual({ missing: "threw", changed: "NotReadableError" });
+      okay(await h.close());
+    }
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
   test("--schedule keeps each port's messages and the immediates in order", async () => {
     const h = probes();
     const orders = new Set<string>();
