@@ -2443,14 +2443,26 @@ function setModuleProp(mod: Mod, key: string, value: unknown): void {
 /**
  * `original`, refused while tear's network is in charge. It keeps the original's properties, and
  * its `util.promisify.custom` is guarded the same way (`promisify(dns.lookup)` resolves to
- * `{ address, family }`, as the original's does).
+ * `{ address, family }`, as the original's does). A call `local` gives arguments for never leaves
+ * the process: while a platform runs its node, the original gets those instead.
  */
-function guardFn(api: string, original: unknown, where: (args: unknown[]) => string, policy: BlockPolicy = "traffic"): AnyFn {
+function guardFn(
+  api: string,
+  original: unknown,
+  where: (args: unknown[]) => string,
+  policy: BlockPolicy = "traffic",
+  local?: (args: unknown[]) => unknown[] | null,
+): AnyFn {
   const fn = original as AnyFn | undefined;
+  const admit = (args: unknown[]): unknown[] => {
+    const inside = local === undefined || currentNetTarget() === null ? null : local(args);
+    if (inside === null) blocked(api, where(args), policy);
+    return inside ?? args;
+  };
   const wrapped = function (this: unknown, ...args: unknown[]) {
-    blocked(api, where(args), policy);
+    const admitted = admit(args);
     if (fn === undefined) throw new TypeError(`${api} is not available`);
-    return fn.apply(this, args);
+    return fn.apply(this, admitted);
   };
   if (fn === undefined) return wrapped;
   keepProps(wrapped, fn);
@@ -2458,8 +2470,7 @@ function guardFn(api: string, original: unknown, where: (args: unknown[]) => str
   if (typeof custom === "function") {
     Object.defineProperty(wrapped, PROMISIFY_CUSTOM, {
       value: function (this: unknown, ...args: unknown[]) {
-        blocked(api, where(args), policy);
-        return (custom as AnyFn).apply(this, args);
+        return (custom as AnyFn).apply(this, admit(args));
       },
       configurable: true,
       writable: true,
@@ -2468,7 +2479,7 @@ function guardFn(api: string, original: unknown, where: (args: unknown[]) => str
   return wrapped;
 }
 
-/** `node:dns` (and `node:dns/promises`) lookups: tear's network resolves no name, so any is the real DNS. */
+/** `node:dns` (and `node:dns/promises`) lookups: tear's network resolves no name but `localhost` (`localhostLookup`), so any other is the real DNS. */
 const DNS_LOOKUPS = [
   "lookup", "lookupService", "resolve", "resolve4", "resolve6", "resolveAny", "resolveCaa", "resolveCname", "resolveMx",
   "resolveNaptr", "resolveNs", "resolvePtr", "resolveSoa", "resolveSrv", "resolveTxt", "reverse",
@@ -2484,6 +2495,17 @@ function describeArg(v: unknown): string {
   if (typeof v === "string") return `type string ('${v}')`;
   if (typeof v === "number") return `type number (${v})`;
   return v === null || v === undefined ? String(v) : `type ${typeof v}`;
+}
+
+/**
+ * `lookup("localhost")` asked for the loopback address itself: `127.0.0.1`, or `::1` for family 6.
+ * The engine still checks the options, and answers an address on the next tick, resolving nothing.
+ */
+function localhostLookup(args: unknown[]): unknown[] | null {
+  const [name, options] = args;
+  if (typeof name !== "string" || name.toLowerCase() !== "localhost") return null;
+  const family = typeof options === "object" && options !== null ? (options as { family?: unknown }).family : options;
+  return [family === 6 || family === "IPv6" ? "::1" : "127.0.0.1", ...args.slice(1)];
 }
 
 function dnsDestination(args: unknown[]): string {
@@ -4175,7 +4197,9 @@ export function wrapBuiltins(): void {
   wrapChildProcess(require("node:child_process") as Mod);
   for (const mod of ["node:dns", "node:dns/promises"]) {
     const m = require(mod) as Mod;
-    for (const name of DNS_LOOKUPS) if (typeof m[name] === "function") m[name] = guardFn(`${mod} ${name}`, m[name], dnsDestination);
+    for (const name of DNS_LOOKUPS) {
+      if (typeof m[name] === "function") m[name] = guardFn(`${mod} ${name}`, m[name], dnsDestination, "traffic", name === "lookup" ? localhostLookup : undefined);
+    }
     if (typeof m["Resolver"] === "function") m["Resolver"] = guardClass(`${mod} Resolver`, m["Resolver"] as new (...args: unknown[]) => object, () => "a DNS resolver");
   }
   const net = require("node:net") as { Socket: { prototype: Mod }; Server?: { prototype: Mod } };
