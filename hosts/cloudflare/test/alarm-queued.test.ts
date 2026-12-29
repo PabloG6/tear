@@ -219,6 +219,43 @@ describe("a queued alarm, and a transaction inside a transaction() that changes 
   });
 });
 
+// Checked against workerd: an alarm set in a transaction() can only fire once that commits.
+describe("an alarm whose running handler moves it in a transaction() that waits past the new time", () => {
+  const at = T0_MS + 1000;
+  for (const [when, to] of [["a later one", T0_MS + 2000], ["the same one", at], ["an earlier one", T0_MS + 500]] as const)
+    for (const ends of ["commit", "throw", "rollback", "inner throws"])
+      test(`to ${when} (${ends})`, async () => {
+        rig.send(`/fid/a/alarm-moves-itself?${new URLSearchParams({ at: String(at), to: String(to), ends })}`);
+        await rig.run();
+        await rig.timers(NODE, T0 + 1000n * MS);
+        expect(log).toEqual([`alarm:${at}`]);
+        await rig.timers(NODE, T0 + 2000n * MS);
+        rig.pay(rig.payments[0]!);
+        expect((await rig.run()).every((r) => r.ok)).toBe(true);
+        await rig.timers(NODE, T0 + 2000n * MS);
+        await rig.timers(NODE, T0 + 10_000n * MS);
+        const inside = ends === "inner throws" ? null : to;
+        const after = ends === "commit" ? to : null;
+        expect(log).toEqual([`alarm:${at}`, `getAlarm:${inside}`, `getAlarm:${after}`, ...(ends === "commit" ? [`alarm:${T0_MS + 2000}`] : [])]);
+      });
+});
+
+// Checked against workerd.
+describe("an alarm whose running handler sets the next one, which waits at the gate by the time it ends", () => {
+  for (const ends of ["return", "throw"])
+    test(`the next one fires once (${ends})`, async () => {
+      rig.send(`/fid/a/alarm-sets-next?${new URLSearchParams({ at: String(T0_MS + 1000), to: String(T0_MS + 2000), ends })}`);
+      await rig.run();
+      await rig.timers(NODE, T0 + 1000n * MS);
+      await rig.timers(NODE, T0 + 2000n * MS);
+      rig.pay(rig.payments[0]!);
+      await rig.run();
+      await rig.timers(NODE, T0 + 2000n * MS);
+      await rig.timers(NODE, T0 + 20_000n * MS);
+      expect(log).toEqual([`alarm:${T0_MS + 1000}`, `alarm:${T0_MS + 2000}`]);
+    });
+});
+
 describe("storage operations not awaited, then sql.exec", () => {
   test("deleteAll() clears the file before the next sql.exec runs", async () => {
     const c = rig.send("/fid/s/delete-all-then-sql");

@@ -154,7 +154,8 @@ export interface GatedObject {
   readonly alarmQueued: () => boolean;
   readonly hasAlarm: () => boolean;
   readonly ops: Array<() => void>;
-  readonly tx: { owner: object | null; waiters: Array<() => void> };
+  /** `alarmChanged`: the open transaction changed the alarm, which it may still undo. */
+  readonly tx: { owner: object | null; waiters: Array<() => void>; alarmChanged: boolean };
   readonly generation: number;
 }
 
@@ -304,7 +305,7 @@ export class GatedStorage implements DurableObjectStorage {
   deleteAll(): Promise<void> {
     return this.op(() => {
       this.o.store.deleteAll();
-      this.dropStaleAlarm();
+      this.alarmChanged();
     }, true);
   }
 
@@ -334,6 +335,7 @@ export class GatedStorage implements DurableObjectStorage {
       const db = o.store.db;
       // Flush any pending ops before creating the savepoint so they belong to the outer scope.
       if (o.ops.length > 0) await this.barrier();
+      const { alarmChanged } = o.tx;
       db.run(`savepoint ${sp}`);
       try {
         const res = await activeTxn.run(parent, () => closure(parent));
@@ -348,6 +350,7 @@ export class GatedStorage implements DurableObjectStorage {
           if (db.inTransaction) {
             db.run(`rollback to savepoint ${sp}`);
             db.run(`release savepoint ${sp}`);
+            o.tx.alarmChanged = alarmChanged;
           }
         }
         throw err;
@@ -384,6 +387,7 @@ export class GatedStorage implements DurableObjectStorage {
       return `${n}:${v}`;
     };
     const before = stamp();
+    o.tx.alarmChanged = false;
     db.run("begin");
     const release = () => {
       o.gate.transactions -= 1;
@@ -448,6 +452,7 @@ export class GatedStorage implements DurableObjectStorage {
     const db = o.store.db;
     // Operations issued before it belong outside the savepoint, and those issued inside it, inside.
     this.flushOps();
+    const { alarmChanged } = o.tx;
     // Savepoints with one name nest: SQLite takes the innermost.
     db.run("savepoint _tear_sync");
     try {
@@ -463,6 +468,7 @@ export class GatedStorage implements DurableObjectStorage {
         if (db.inTransaction) {
           db.run("rollback to savepoint _tear_sync");
           db.run("release savepoint _tear_sync");
+          o.tx.alarmChanged = alarmChanged;
         }
       }
       throw err;
@@ -475,6 +481,11 @@ export class GatedStorage implements DurableObjectStorage {
     if (o.ops.length === 0) return;
     while (o.ops.length > 0) o.ops.shift()!();
     o.kick();
+  }
+
+  private alarmChanged(): void {
+    this.o.tx.alarmChanged = true;
+    this.dropStaleAlarm();
   }
 
   /**
@@ -512,14 +523,14 @@ export class GatedStorage implements DurableObjectStorage {
     return this.op(() => {
       // T75: Truncate fractional milliseconds (consistent with getAlarm() BigInt division).
       this.o.store.setAlarm(BigInt(Math.trunc(ms)) * 1_000_000n);
-      this.dropStaleAlarm();
+      this.alarmChanged();
     }, true);
   }
 
   deleteAlarm(): Promise<void> {
     return this.op(() => {
       this.o.store.deleteAlarm();
-      this.dropStaleAlarm();
+      this.alarmChanged();
     }, true);
   }
 

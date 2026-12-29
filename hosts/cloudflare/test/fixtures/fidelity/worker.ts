@@ -134,6 +134,7 @@ async function txnSync(storage: DurableObjectState["storage"], name: string): Pr
 export class Fid {
   readonly state: DurableObjectState;
   readonly env: Env;
+  onAlarm: (() => Promise<void>) | null = null;
 
   constructor(
     state: DurableObjectState,
@@ -208,6 +209,44 @@ export class Fid {
         return Response.json({ u: (await storage.get("u")) ?? null, afterRollback });
       }
       case "/alarm-set":
+        await storage.setAlarm(Number(q.get("at")));
+        return new Response("ok");
+      case "/alarm-moves-itself":
+        // The alarm's handler moves it in a transaction(), then waits there, in the inner one or the outer.
+        this.onAlarm = async () => {
+          const wait = () => fetch(`${this.env.PAYMENTS_URL}/charge`, { method: "POST" });
+          const look = async (s: { getAlarm(): Promise<number | null> }) => void log.push(`getAlarm:${await s.getAlarm()}`);
+          const ends = q.get("ends");
+          await storage
+            .transaction(async (txn) => {
+              await storage
+                .transaction(async (inner) => {
+                  await inner.setAlarm(Number(q.get("to")));
+                  if (ends === "inner throws") {
+                    await wait();
+                    throw new Error("undo inner");
+                  }
+                })
+                .catch(() => {});
+              if (ends !== "inner throws") await wait();
+              await look(txn);
+              if (ends === "throw") throw new Error("undo");
+              if (ends === "rollback") txn.rollback();
+            })
+            .catch(() => {});
+          await look(storage);
+        };
+        await storage.setAlarm(Number(q.get("at")));
+        return new Response("ok");
+      case "/alarm-sets-next":
+        // The alarm's handler sets the next one behind a closed gate, across a fetch.
+        this.onAlarm = async () => {
+          await this.state.blockConcurrencyWhile(async () => {
+            await storage.setAlarm(Number(q.get("to")));
+            await fetch(`${this.env.PAYMENTS_URL}/charge`, { method: "POST" });
+          });
+          if (q.get("ends") === "throw") throw new Error("failed on purpose");
+        };
         await storage.setAlarm(Number(q.get("at")));
         return new Response("ok");
       case "/bcw-alarm":
@@ -333,6 +372,9 @@ export class Fid {
 
   async alarm(): Promise<void> {
     log.push(`alarm:${Date.now()}`);
+    const run = this.onAlarm;
+    this.onAlarm = null;
+    await run?.();
   }
 
   async webSocketClose(ws: HibernatableWebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
