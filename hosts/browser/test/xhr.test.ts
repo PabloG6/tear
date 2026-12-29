@@ -204,6 +204,7 @@ describe("events and states", () => {
 describe("requests", () => {
   const cases: [method: string, body: string, contentType: string | undefined, sent: unknown][] = [
     ["POST", "'a'", "text/plain;charset=UTF-8", { text: "a" }],
+    ["POST", "'hi 👋'.slice(0, 4)", "text/plain;charset=UTF-8", { text: "hi \uFFFD" }],
     ["POST", "new URLSearchParams({ a: 'b c' })", "application/x-www-form-urlencoded;charset=UTF-8", { text: "a=b+c" }],
     ["POST", "new Blob(['a'], { type: 'image/png' })", "image/png", { bytes: "YQ==" }],
     ["POST", "new Uint8Array([97])", undefined, { bytes: "YQ==" }],
@@ -233,6 +234,10 @@ describe("requests", () => {
     const post = `const x = new XMLHttpRequest(); x.open('POST', S + '/p'); ${watch} x.send('hello');`;
     expect(await run(post)).toEqual(["loadstart 0/5", "progress 5/5", "load 5/5", "loadend 5/5"]);
     expect(await run(`${post} x.abort();`)).toEqual(["loadstart 0/5", "abort 0/0", "loadend 0/0"]);
+    const patchedUsp = `const u = new URLSearchParams({ a: 'b' }); u.toString = () => '1234567890'; const x = new XMLHttpRequest(); x.open('POST', S + '/p'); ${watch} x.send(u);`;
+    expect(await run(patchedUsp, async (h) => expect((h.sent[0] as unknown as { body: unknown }).body).toEqual({ text: "a=b" }))).toEqual(["loadstart 0/3", "progress 3/3", "load 3/3", "loadend 3/3"]);
+    const crossFrameUsp = `const f = document.createElement('iframe'); document.body.appendChild(f); const u = new f.contentWindow.URLSearchParams({ a: 'b' }); u.toString = () => '1234567890'; const x = new XMLHttpRequest(); x.open('POST', S + '/p'); ${watch} x.send(u);`;
+    expect(await run(crossFrameUsp, async (h) => expect((h.sent[0] as unknown as { body: unknown }).body).toEqual({ text: "a=b" }))).toEqual(["loadstart 0/3", "progress 3/3", "load 3/3", "loadend 3/3"]);
   });
 
   test("abort() inside an upload's progress ends the upload before the request", async () => {
@@ -240,6 +245,11 @@ describe("requests", () => {
       for (const n of ['loadstart', 'progress', 'abort', 'load', 'loadend']) x.upload.addEventListener(n, (e) => { log.push(n + ' ' + e.loaded + '/' + e.total); if (n === 'progress') x.abort(); });
       x.send('hello');`;
     expect(await run(code)).toEqual(["loadstart 0/5", "progress 5/5", "abort 5/5", "loadend 5/5", "x abort", "x loadend"]);
+  });
+
+  test("open() rejects non-ByteString and invalid HTTP token methods", async () => {
+    const code = "const x = new XMLHttpRequest(); for (const m of ['\\ud800', 'BAD METHOD']) { try { x.open(m, S + '/p'); log.push('ok'); } catch (e) { log.push(e.name); } }";
+    expect(await run(code)).toEqual(["TypeError", "SyntaxError"]);
   });
 
   test("an empty body's upload only starts", async () => {

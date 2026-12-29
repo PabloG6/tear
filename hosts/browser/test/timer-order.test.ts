@@ -197,6 +197,40 @@ describe("timers due in the same millisecond", () => {
     expect(result).toEqual({ log: ["first@10", "second@10", "third@10"], nextTimerNs: null });
   }, 60_000);
 
+  for (const [where, setup] of [
+    ["the page", null],
+    ["a same-origin frame", `new Promise((resolve) => {
+      const frame = document.createElement("iframe");
+      frame.src = "/child.html";
+      frame.onload = () => { window.frame = frame.contentWindow; resolve(); };
+      document.body.append(frame);
+    })`],
+  ] as const) {
+    for (const [navigate, action] of [
+      ["mailto: link click", `const a = document.createElement("a"); a.href = "mailto:a@b.c"; a.click();`],
+      ['location.href = "tel:"', `location.href = "tel:+15555550100";`],
+      ['window.open("mailto:", "_self")', `window.open("mailto:a@b.c", "_self");`],
+    ] as const) {
+      test(`${navigate} in ${where} keeps a setInterval ticking`, async () => {
+        const h = harness(host);
+        await h.open();
+        try {
+          if (setup !== null) ok(await h.act(setup));
+          const inContext = (code: string) => (setup === null ? code : `frame.eval(${JSON.stringify(code)})`);
+          ok(await h.act(inContext(`setInterval(() => say("tick"), 10);`)));
+          ok(await h.act(inContext(action)));
+          const r = await h.timers(EPOCH + 35n * MS);
+          expect({ log: await h.observe<string[]>(), nextTimerNs: r.nextTimerNs }).toEqual({
+            log: ["tick@10", "tick@20", "tick@30"],
+            nextTimerNs: EPOCH + 40n * MS,
+          });
+        } finally {
+          await h.close();
+        }
+      }, 60_000);
+    }
+  }
+
   test("a native fetch started by a held callback completes after the batch", async () => {
     const expected = Array.from({ length: 200 }, (_, i) => `timer ${i}`);
     for (let run = 0; run < 3; run++) {
@@ -209,5 +243,54 @@ describe("timers due in the same millisecond", () => {
       `, "0", 40);
       expect(result).toEqual({ log: [...expected, "ok"], nextTimerNs: null });
     }
+  }, 60_000);
+
+  const sandboxedFrame = (body: string) => `new Promise((resolve) => {
+    addEventListener("message", (event) => log.push(event.data));
+    const frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.srcdoc = ${JSON.stringify(`<body><script>${body}</script>`).replace(/<\//g, "<\\/")};
+    frame.onload = resolve;
+    document.body.append(frame);
+  })`;
+
+  test("a fetch started by a sandboxed frame's held callback completes after the batch", async () => {
+    const expected = Array.from({ length: 200 }, (_, i) => `timer ${i}`);
+    for (let run = 0; run < 3; run++) {
+      const result = await fire(sandboxedFrame(`
+        setTimeout(() => {
+          parent.postMessage("timer 0", "*");
+          void fetch("/response.txt").then((r) => r.text()).then((text) => parent.postMessage(text, "*"));
+        }, 10);
+        for (let i = 1; i < 200; i++) setTimeout(() => parent.postMessage("timer " + i, "*"), 10);
+      `), "0", 40);
+      expect(result).toEqual({ log: [...expected, "ok"], nextTimerNs: null });
+    }
+  }, 60_000);
+
+  for (const [name, before, after] of [
+    ["a navigation", "", ""],
+    ["document.open() and a navigation", 'document.open(); document.write("<body>"); document.close();', ""],
+    ["a navigation without a body", "document.body.remove();", 'document.documentElement.append(document.createElement("body"));'],
+  ] as const) {
+    test(`${name} in a sandboxed frame's held callback ends the batch`, async () => {
+      const { log } = await fire(sandboxedFrame(`
+        setTimeout(() => { parent.postMessage("first", "*"); ${before} location.href = "/child.html"; ${after} }, 10);
+        for (let i = 1; i < 200; i++) setTimeout(() => parent.postMessage("stray", "*"), 10);
+      `), "0", 40);
+      expect(log[0]).toBe("first");
+      // Until the new document loads, the old one still releases one timer per evaluation.
+      expect(log.length).toBeLessThan(50);
+    }, 60_000);
+  }
+
+  test("a sandboxed frame's held callbacks still run when a navigation does not replace the document", async () => {
+    const result = await fire(sandboxedFrame(`
+      const say = (label) => parent.postMessage(label + "@" + (Date.now() - 1767225600000), "*");
+      setTimeout(() => { say("first"); location.href = "/no-content"; }, 10);
+      setTimeout(() => say("second"), 10);
+      setTimeout(() => say("third"), 10);
+    `), "0", 40);
+    expect(result).toEqual({ log: ["first@10", "second@10", "third@10"], nextTimerNs: null });
   }, 60_000);
 });
