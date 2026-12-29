@@ -27,6 +27,8 @@ import { type HttpPort, TearHttpServer, clientRequest, incoming } from "./node-h
 import { builtins } from "../builtins/runtime.ts";
 import {
   type BunWebSocketHandlers,
+  WS_PACKAGE,
+  type WebSocketInit,
   type WsPort,
   type WsServerHost,
   WsServer,
@@ -35,6 +37,7 @@ import {
   TearClientWebSocket,
   TearServerWebSocket,
   Topics,
+  basicAuth,
   setWsServerHostLookup,
   wsServerHandlers,
 } from "./ws.ts";
@@ -1067,12 +1070,17 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   /** `new WebSocket(url, protocols)` in-band, or an escape for a destination outside the system. */
-  webSocket(url: string, protocols: string[], headers = new Headers()): object {
+  webSocket(url: string, protocols: string[], headers = new Headers(), init: WebSocketInit = {}): object {
     const route = this.route(url);
     if (route === undefined || !/^wss?:/.test(url)) throw this.escape("WebSocket", url);
     const conn = `${this.nodeName()}/${this.nextConn++}`;
-    // The configured engine's default; without one, that of the runtime this host runs on.
-    const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
+    const engine = this.engine();
+    if (engine === "bun") {
+      // Only Bun reads a single `protocol` and the URL's login.
+      if (protocols.length === 0 && init.protocol) protocols = [init.protocol];
+      const login = basicAuth(url);
+      if (login !== null && !headers.has("authorization")) headers.set("authorization", login);
+    } else if (init[WS_PACKAGE] !== true) headers.delete("host"); // Node's global writes its own.
     // Asked for in the header and as an argument: Bun sends the header's, Node both.
     const inHeader = protocolsOf(headers.get("sec-websocket-protocol"));
     if (inHeader.length > 0) protocols = engine === "node" ? [...inHeader, ...protocols] : inHeader;
@@ -1091,7 +1099,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
 
   /** The `ws` package's `WebSocket` client, as the shim over the in-band `WebSocket`. */
   wsClient(args: unknown[]): object {
-    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined, args[2] as ConstructorParameters<typeof WsSocket>[2]);
+    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined, args[2] as ConstructorParameters<typeof WsSocket>[2], this.engine());
+  }
+
+  /** The configured engine; without one, that of the runtime this host runs on. */
+  private engine(): "bun" | "node" {
+    return this.options.engine ?? (isBunRuntime ? "bun" : "node");
   }
 
   captureWsServer(server: WsServer): void {
@@ -1303,7 +1316,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         }
         return;
       case "reset": {
-        const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
+        const engine = this.engine();
         const was = c.state;
         const err =
           was === "waiting" && m.refused === true
