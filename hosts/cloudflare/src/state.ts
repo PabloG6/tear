@@ -173,14 +173,8 @@ export class GatedStorage implements DurableObjectStorage {
   private rolledBack = false;
   /** A transaction's: whether one of its operations wrote. */
   private wrote = false;
-  /** A transaction's: whether it deleted or moved the alarm (a queued one goes once it commits). */
-  private alarmDirty = false;
   /** Counter for nested transaction SQLite SAVEPOINT names. */
   private savepointSeq = 0;
-  /** `transactionSync` calls open now (they nest). */
-  private syncDepth = 0;
-  /** Whether an open `transactionSync` deleted or moved the alarm. */
-  private syncAlarmDirty = false;
 
   private readonly o: GatedObject;
   private readonly gen: number;
@@ -309,7 +303,7 @@ export class GatedStorage implements DurableObjectStorage {
   deleteAll(): Promise<void> {
     return this.op(() => {
       this.o.store.deleteAll();
-      this.alarmChanged();
+      this.dropStaleAlarm();
     }, true);
   }
 
@@ -427,7 +421,7 @@ export class GatedStorage implements DurableObjectStorage {
       o.gate.storage -= 1;
       try {
         db.run("commit");
-        if (txn.alarmDirty) o.unqueueAlarm();
+        this.dropStaleAlarm();
       } catch {
         if (db.inTransaction) db.run("rollback");
       }
@@ -454,11 +448,11 @@ export class GatedStorage implements DurableObjectStorage {
     this.flushOps();
     // Savepoints with one name nest: SQLite takes the innermost.
     db.run("savepoint _tear_sync");
-    this.syncDepth += 1;
     try {
       const out = closure();
       this.flushOps();
       db.run("release savepoint _tear_sync");
+      this.dropStaleAlarm();
       return out;
     } catch (err) {
       // After ctx.abort() the object was reset, and its transaction rolled back with it.
@@ -470,13 +464,6 @@ export class GatedStorage implements DurableObjectStorage {
         }
       }
       throw err;
-    } finally {
-      this.syncDepth -= 1;
-      if (this.syncDepth === 0 && this.syncAlarmDirty) {
-        this.syncAlarmDirty = false;
-        // A queued alarm is stored as running: if it still is, the change was rolled back.
-        if (o.generation === this.gen && o.store.alarm()?.running !== true) o.unqueueAlarm();
-      }
     }
   }
 
@@ -488,11 +475,12 @@ export class GatedStorage implements DurableObjectStorage {
     o.kick();
   }
 
-  /** The stored alarm was deleted or moved: one queued at the gate is stale (inside a transaction, once it commits). */
-  private alarmChanged(): void {
-    if (this.inTransaction) this.alarmDirty = true;
-    else if (this.syncDepth > 0) this.syncAlarmDirty = true;
-    else this.o.unqueueAlarm();
+  /**
+   * Drops the alarm queued at the gate if it was deleted or moved. While a transaction is open that
+   * may still be undone, so the outermost commit decides.
+   */
+  private dropStaleAlarm(): void {
+    if (!this.o.store.db.inTransaction) this.o.unqueueAlarm();
   }
 
   /** Undoes the transaction now: its later operations reject. */
@@ -521,14 +509,14 @@ export class GatedStorage implements DurableObjectStorage {
     return this.op(() => {
       // T75: Truncate fractional milliseconds (consistent with getAlarm() BigInt division).
       this.o.store.setAlarm(BigInt(Math.trunc(ms)) * 1_000_000n);
-      this.alarmChanged();
+      this.dropStaleAlarm();
     }, true);
   }
 
   deleteAlarm(): Promise<void> {
     return this.op(() => {
       this.o.store.deleteAlarm();
-      this.alarmChanged();
+      this.dropStaleAlarm();
     }, true);
   }
 

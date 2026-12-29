@@ -5,7 +5,7 @@
  * after closing (`crash`), fetches first (`slow`) or doesn't close (any other name). `Bare`
  * accepts WebSockets and has no `webSocketClose`.
  */
-import type { DurableObjectNamespace, DurableObjectState, HibernatableWebSocket } from "../../../src/state.ts";
+import type { DurableObjectNamespace, DurableObjectState, DurableObjectStorage, HibernatableWebSocket } from "../../../src/state.ts";
 import { log } from "../log.ts";
 
 interface Env {
@@ -35,6 +35,45 @@ export default {
     return stub.fetch(`http://do.internal/${rest.join("/")}${url.search}`, { method: req.method, body });
   },
 };
+
+/** The alarm change `via` a storage object, inside an `inner` transaction inside a `transaction()`. */
+export interface NestedAlarm {
+  via: "txn" | "storage";
+  then: "delete" | "set" | "nothing";
+  at: string;
+  inner: "transactionSync" | "transaction";
+  innerEnds: "commit" | "throw";
+  outerEnds: "commit" | "throw" | "rollback";
+  /** When the alarm comes due: before the outer transaction, in it, or in the inner one (async only). */
+  due: "before" | "during" | "inside";
+}
+
+export async function nestedAlarm(storage: DurableObjectStorage, c: NestedAlarm, untilDue: () => Promise<unknown>): Promise<void> {
+  if (c.due === "before") await untilDue();
+  await storage
+    .transaction(async (txn) => {
+      if (c.due === "during") await untilDue();
+      const change = () => {
+        const s = c.via === "txn" ? txn : storage;
+        if (c.then === "delete") void s.deleteAlarm();
+        if (c.then === "set") void s.setAlarm(Number(c.at));
+        if (c.innerEnds === "throw") throw new Error("undo inner");
+      };
+      try {
+        if (c.inner === "transactionSync") storage.transactionSync(change);
+        else
+          await storage.transaction(async () => {
+            if (c.due === "inside") await untilDue();
+            change();
+          });
+      } catch {
+        // The inner one rolled back.
+      }
+      if (c.outerEnds === "throw") throw new Error("undo outer");
+      if (c.outerEnds === "rollback") txn.rollback();
+    })
+    .catch(() => {});
+}
 
 /** One `transactionSync` case: what it returned or threw, and the rows and the key it left. */
 async function txnSync(storage: DurableObjectState["storage"], name: string): Promise<unknown> {
@@ -204,6 +243,13 @@ export class Fid {
           } catch {
             // Rolled back.
           }
+        });
+        log.push("bcw:done");
+        return new Response("ok");
+      case "/bcw-nested-alarm":
+        // Behind a closed gate, a transaction changes the alarm in an inner one; each commits or throws.
+        await this.state.blockConcurrencyWhile(async () => {
+          await nestedAlarm(storage, Object.fromEntries(q) as unknown as NestedAlarm, () => fetch(`${this.env.PAYMENTS_URL}/charge`, { method: "POST" }));
         });
         log.push("bcw:done");
         return new Response("ok");

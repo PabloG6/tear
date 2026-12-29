@@ -219,7 +219,7 @@ export interface CloudflareOptions {
 
 type GateEvent =
   | { readonly id: number; readonly kind: "request"; readonly msg: Extract<WireMessage, { kind: "request" | "ws-open" }>; readonly label: string }
-  | { readonly id: number; readonly kind: "alarm"; readonly label: string }
+  | { readonly id: number; readonly kind: "alarm"; readonly label: string; readonly alarmNs: bigint }
   | { readonly id: number; readonly kind: "ws-message"; readonly conn: string; readonly data: string | ArrayBuffer; readonly label: string }
   | { readonly id: number; readonly kind: "ws-close"; readonly conn: string; readonly code: number; readonly reason: string; readonly wasClean: boolean; readonly label: string };
 
@@ -1414,7 +1414,8 @@ export class CloudflarePlatform implements PlatformAdapter {
     };
     d.kick = () => this.kick(t, d);
     d.unqueueAlarm = () => {
-      d.inbox = d.inbox.filter((e) => e.kind !== "alarm");
+      const stored = d.store.alarm()?.alarmNs;
+      d.inbox = d.inbox.filter((e) => e.kind !== "alarm" || e.alarmNs === stored);
     };
     d.hasAlarm = () => {
       const wiring = this.opts.durableObjects?.[className];
@@ -1459,9 +1460,9 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   /** The alarm fired: it's no longer pending (`getAlarm()` is null) and waits at the gate, once. */
   private queueAlarm(d: DoNode): void {
-    if (d.inbox.some((e) => e.kind === "alarm")) return;
     d.store.markRunning();
-    d.inbox.push({ id: d.nextEvent++, kind: "alarm", label: `alarm do:${d.className}/*` });
+    if (d.inbox.some((e) => e.kind === "alarm")) return;
+    d.inbox.push({ id: d.nextEvent++, kind: "alarm", label: `alarm do:${d.className}/*`, alarmNs: d.store.alarm()!.alarmNs });
   }
 
   private doQuiet(d: DoNode): boolean {

@@ -125,6 +125,59 @@ describe("an alarm queued behind a closed gate, and a transactionSync that chang
   }
 });
 
+// Checked against workerd: undoing either transaction keeps the alarm, else the change stands.
+describe("a queued alarm, and a transaction inside a transaction() that changes it", () => {
+  const at = T0_MS + 1000;
+  const later = T0_MS + 3000;
+  for (const inner of ["transactionSync", "transaction"])
+    for (const innerEnds of ["commit", "throw"])
+      for (const outerEnds of ["commit", "throw", "rollback"])
+        test(`${inner} (${innerEnds}) in transaction() (${outerEnds})`, async () => {
+          const undone = innerEnds === "throw" || outerEnds !== "commit";
+          for (const due of ["before", "during", ...(inner === "transaction" ? ["inside"] : [])])
+            for (const via of ["txn", "storage"])
+              for (const then of ["delete", "set"]) {
+                await rig.close();
+                log.length = 0;
+                rig = new Rig(fixtureHost({ wrangler: FIDELITY }));
+                await rig.open();
+                rig.send(`/fid/a/alarm-set?at=${at}`);
+                await rig.run();
+                const c = { due, via, then, inner, innerEnds, outerEnds };
+                rig.send(`/fid/a/bcw-nested-alarm?${new URLSearchParams({ ...c, at: String(later) })}`);
+                await rig.run();
+                await rig.timers(NODE, T0 + 1000n * MS);
+                expect(rig.platform.inspect(NODE)!.queued).toEqual(["alarm do:Fid/*"]);
+                rig.pay(rig.payments[0]!);
+                expect((await rig.run()).every((r) => r.ok)).toBe(true);
+                // What is due now fires now, not at some later time.
+                const next = rig.platform.nextTimerNs(NODE);
+                if (next !== null && next <= T0 + 1000n * MS) await rig.timers(NODE, T0 + 1000n * MS);
+                await rig.timers(NODE, T0 + 3000n * MS);
+                await rig.timers(NODE, T0 + 10_000n * MS);
+                const fired = undone ? [`alarm:${at}`] : then === "set" ? [`alarm:${later}`] : [];
+                expect({ ...c, log: [...log] }).toEqual({ ...c, log: ["bcw:done", ...fired] });
+              }
+        });
+
+  test("one that comes due inside an inner transaction() that throws keeps its place in the queue", async () => {
+    rig.send(`/fid/a/alarm-set?at=${at}`);
+    await rig.run();
+    rig.send("/fid/a/bcw-nested-alarm?due=inside&inner=transaction&then=nothing&innerEnds=throw&outerEnds=commit");
+    await rig.run();
+    await rig.timers(NODE, T0 + 1000n * MS);
+    rig.send("/fid/a/enter");
+    await rig.run();
+    rig.pay(rig.payments[0]!);
+    const queued = ["alarm do:Fid/*", "gate do:Fid/*: POST /enter"];
+    expect(rig.platform.inspect(NODE)!.queued).toEqual(queued);
+    const turn = await rig.next();
+    expect(turn.decisions.platform.decisions).toHaveLength(1);
+    await rig.run();
+    expect(log.slice().sort()).toEqual([`alarm:${at}`, "R:enter", "bcw:done"].sort());
+  });
+});
+
 describe("storage operations not awaited, then sql.exec", () => {
   test("deleteAll() clears the file before the next sql.exec runs", async () => {
     const c = rig.send("/fid/s/delete-all-then-sql");
