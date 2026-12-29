@@ -1460,6 +1460,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       let res: unknown;
       try {
         res = await this.answer(handler, req, true);
+        if (res instanceof Response) res = withCookies(req, res);
       } catch (err) {
         if (pending.upgraded === null) res = await this.answerError(handler, req, err);
       } finally {
@@ -1469,7 +1470,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       if (pending.cancelled) return;
       const up = pending.upgraded;
       if (up === null) {
-        this.respond(this.serverConn(m, abort), res instanceof Response ? withCookies(req, res) : res);
+        this.respond(this.serverConn(m, abort), res);
         return;
       }
       if (res instanceof Response) this.checkFailed("response-twice", `${m.conn}: the fetch handler upgraded the request and also returned a Response`);

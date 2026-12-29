@@ -89,6 +89,7 @@ test("fetchRefusedError uses protocol default ports and literal IP addresses", (
     ["http://[::1]:8443/x", "::1", 8443],
     ["https://[::1]/x", "::1", 443],
     ["http://127.0.0.2:9000/x", "127.0.0.2", 9000],
+    ["http://../x", "127.0.0.1", 80],
   ] as const;
   for (const [url, address, port] of cases) {
     const err = fetchRefusedError("refused", url, "node");

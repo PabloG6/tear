@@ -537,7 +537,7 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
       failure === "refused" ? ["Failed to connect", "ECONNREFUSED"]
       : failure === "cut" ? ["Connection ended", "ECONNRESET"]
       : [`Expected 101 status code: ${failure}`];
-    const message = `WebSocket connection to '${new URL(this.url).href}' failed: ${reason}`;
+    const message = `WebSocket connection to '${withoutLogin(new URL(this.url).href)}' failed: ${reason}`;
     const error = Object.assign(new Error(message), code !== undefined && { code });
     return new ErrorEvent("error", { message, error });
   }

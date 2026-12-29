@@ -44,7 +44,7 @@ function refusalEndpoint(url: string): { address: string; port: number } {
   // A URL's host is an IPv6 address in brackets, an IPv4 one in digits, or a name. (Not `isIP`: this
   // file loads before tear wraps `node:net`.)
   const { hostname } = parsed;
-  const address = hostname.startsWith("[") ? hostname.slice(1, -1) : /^[\d.]+$/.test(hostname) ? hostname : "127.0.0.1";
+  const address = hostname.startsWith("[") ? hostname.slice(1, -1) : /^\d[\d.]+$/.test(hostname) ? hostname : "127.0.0.1";
   const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" || parsed.protocol === "wss:" ? 443 : 80;
   return { address, port };
 }

@@ -178,6 +178,22 @@ describe("the client WebSocket", () => {
     });
   }
 
+  test("Bun's reason leaves the URL's login out, but the socket's url keeps it", async () => {
+    const log: unknown[] = [];
+    const act = (_app: null, url: string) => {
+      const socket = new WebSocket(url);
+      socket.onerror = (e) => log.push([(e as ErrorEvent).message, ((e as ErrorEvent).error as Error).message, socket.url]);
+    };
+    const h = track(drive(js<null, string>({ engine: "bun", runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    for (const [i, login] of ["user:pass@", "user@", ":pass@", "bob:s%40c@"].entries()) {
+      ok(await h.act(`ws://${login}server.tear.test/room?u=a:b@c`));
+      ok(await h.deliver({ conn: `client/${i}`, from: "server", to: "client", kind: "response", status: 401, headers: {}, body: { text: "no" } }));
+      const message = "WebSocket connection to 'ws://server.tear.test/room?u=a:b@c' failed: Expected 101 status code: 401";
+      expect(log.pop()).toEqual([message, message, `ws://${login}server.tear.test/room?u=a:b@c`]);
+    }
+  });
+
   test("closing while connecting resets the connection", async () => {
     const h = client();
     ok(await h.open());
@@ -747,6 +763,31 @@ describe("Bun.serve's websocket handlers", () => {
       ok(await h.open());
       const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
       expect(r.out).toMatchObject([{ conn: "a/0", to: "a", kind: "response", status }]);
+    });
+  }
+
+  // What Bun 1.4.4 sends: the route's cookies once, and none on the 500 it answers by itself.
+  const set = "a=1; Path=/; SameSite=Lax";
+  const throws = () => { throw new Error("boom"); };
+  for (const [what, answer, error, status, cookies] of [
+    ["answers", () => new Response("no", { status: 401 }), undefined, 401, [set]],
+    ["answers with a cookie of its own", () => new Response("no", { status: 401, headers: { "set-cookie": "own=1" } }), undefined, 401, ["own=1", set]],
+    ["throws, with an error handler", throws, () => new Response("x", { status: 418 }), 418, [set]],
+    ["throws, with an error handler that sets one", throws, () => new Response("x", { status: 418, headers: { "set-cookie": "own=1" } }), 418, ["own=1", set]],
+    ["throws, with no error handler", throws, undefined, 500, []],
+    ["throws, with an error handler that throws", throws, throws, 500, []],
+  ] as const) {
+    test(`a route that sets a cookie and ${what} refuses the connection with ${cookies.length} set-cookie`, async () => {
+      const serve = () => {
+        const route = (req: Bun.BunRequest) => (req.cookies.set("a", "1"), answer());
+        Bun.serve({ websocket: { message() {} }, routes: { "/room": route }, error });
+        return null;
+      };
+      const h = track(drive(js<null, null>({ runtime: builtins(), start: serve }), "server"));
+      ok(await h.open());
+      const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
+      expect(r.out).toMatchObject([{ kind: "response", status }]);
+      expect([(r.out[0] as { headers: Record<string, unknown> }).headers["set-cookie"] ?? []].flat()).toEqual([...cookies]);
     });
   }
 
