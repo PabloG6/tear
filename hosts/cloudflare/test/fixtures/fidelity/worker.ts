@@ -36,6 +36,56 @@ export default {
   },
 };
 
+/** One `transactionSync` case: what it returned or threw, and the rows and the key it left. */
+async function txnSync(storage: DurableObjectState["storage"], name: string): Promise<unknown> {
+  const add = (k: string) => storage.sql.exec("insert into s values (?)", k);
+  const fail = () => {
+    throw new Error("undo");
+  };
+  const cases: Record<string, () => unknown> = {
+    commit: () => storage.transactionSync(() => (add("a"), 7)),
+    throw: () => storage.transactionSync(() => (add("a"), fail())),
+    constraint: () => storage.transactionSync(() => (add("a"), add("a"))),
+    "inner-throws": () =>
+      storage.transactionSync(() => {
+        add("a");
+        try {
+          storage.transactionSync(() => (add("b"), fail()));
+        } catch {
+          add("c");
+        }
+      }),
+    "outer-throws": () => storage.transactionSync(() => (storage.transactionSync(() => add("b")), fail())),
+    // The savepoint commits when the closure returns its promise: a later rejection undoes nothing.
+    async: () => storage.transactionSync(async () => (add("a"), await null, add("b"), fail())),
+    "put-inside": () => storage.transactionSync(() => (void storage.put("k", 1), fail())),
+    "put-before": () => {
+      void storage.put("k", 1);
+      storage.transactionSync(fail);
+    },
+    "in-transaction": () =>
+      storage.transaction(async () => {
+        add("a");
+        try {
+          storage.transactionSync(() => (add("b"), fail()));
+        } catch {
+          add("c");
+        }
+      }),
+    "transaction-throws": () => storage.transaction(async () => (storage.transactionSync(() => add("a")), fail())),
+    "no-closure": () => storage.transactionSync(undefined as never),
+  };
+  storage.sql.exec("create table s (k text primary key)");
+  let result: unknown;
+  try {
+    result = (await cases[name]!()) ?? null;
+  } catch (err) {
+    result = (err as Error).message;
+  }
+  const rows = storage.sql.exec<{ k: string }>("select k from s order by k").toArray();
+  return { result, rows: rows.map((r) => r.k).join(""), k: (await storage.get("k")) ?? null };
+}
+
 export class Fid {
   readonly state: DurableObjectState;
   readonly env: Env;
@@ -141,6 +191,33 @@ export class Fid {
         });
         log.push("bcw:done");
         return new Response("ok");
+      case "/bcw-sync-alarm":
+        // Behind a closed gate, a transactionSync deletes or moves the alarm, then commits or throws.
+        await this.state.blockConcurrencyWhile(async () => {
+          await fetch(`${this.env.PAYMENTS_URL}/charge`, { method: "POST" });
+          try {
+            storage.transactionSync(() => {
+              if (q.get("then") === "delete") void storage.deleteAlarm();
+              else void storage.setAlarm(Number(q.get("at")));
+              if (q.get("how") === "throw") throw new Error("undo");
+            });
+          } catch {
+            // Rolled back.
+          }
+        });
+        log.push("bcw:done");
+        return new Response("ok");
+      case "/txn-sync":
+        return Response.json(await txnSync(storage, q.get("case")!));
+      case "/txn-sync-abort":
+        storage.sql.exec("create table s (k text)");
+        storage.transactionSync(() => {
+          storage.sql.exec("insert into s values ('lost')");
+          this.state.abort("mid-transaction");
+        });
+        return new Response("unreachable");
+      case "/txn-sync-rows":
+        return Response.json(storage.sql.exec("select k from s").toArray());
       case "/txn-ddl-then-notify":
         // A transaction that only changes the schema commits as a write too.
         await storage.transaction(async () => {

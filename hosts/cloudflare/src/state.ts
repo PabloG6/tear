@@ -7,7 +7,8 @@
  * `getAlarm`, `setAlarm`, `deleteAlarm`, `transaction`, `sync`) suspends the invocation (the
  * platform completes it on a later settle round, never synchronously) and closes the object's input
  * gate while it's in flight; `blockConcurrencyWhile` and `transaction` keep it closed until their
- * callback settles, even across an outbound `fetch`.
+ * callback settles, even across an outbound `fetch`. `sql.exec` and `transactionSync` are
+ * synchronous: they finish before anything else can run.
  */
 import type { SQLQueryBindings } from "bun:sqlite";
 import { tearStorage } from "@tear/host/builtins";
@@ -71,6 +72,7 @@ export interface DurableObjectStorage {
   deleteAll(): Promise<void>;
   list<T = unknown>(options?: ListOptions): Promise<Map<string, T>>;
   transaction<T>(closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T>;
+  transactionSync<T>(closure: () => T): T;
   sync(): Promise<void>;
   getAlarm(): Promise<number | null>;
   setAlarm(scheduledTime: number | Date): Promise<void>;
@@ -78,7 +80,7 @@ export interface DurableObjectStorage {
   readonly sql: SqlStorage;
 }
 
-export interface DurableObjectTransaction extends Omit<DurableObjectStorage, "transaction" | "sql"> {
+export interface DurableObjectTransaction extends Omit<DurableObjectStorage, "transaction" | "transactionSync" | "sql"> {
   rollback(): void;
 }
 
@@ -175,6 +177,10 @@ export class GatedStorage implements DurableObjectStorage {
   private alarmDirty = false;
   /** Counter for nested transaction SQLite SAVEPOINT names. */
   private savepointSeq = 0;
+  /** `transactionSync` calls open now (they nest). */
+  private syncDepth = 0;
+  /** Whether an open `transactionSync` deleted or moved the alarm. */
+  private syncAlarmDirty = false;
 
   private readonly o: GatedObject;
   private readonly gen: number;
@@ -432,9 +438,60 @@ export class GatedStorage implements DurableObjectStorage {
     return out;
   }
 
+  /**
+   * Runs `closure` in one SQLite savepoint and returns its result; a throw undoes what it wrote.
+   * It never suspends, so nothing interleaves and the gate has no part in it. As in workerd, an
+   * async closure commits at its first `await`.
+   */
+  transactionSync<T>(closure: () => T): T {
+    this.live();
+    if (typeof closure !== "function") {
+      throw new TypeError("Failed to execute 'transactionSync' on 'DurableObjectStorage': parameter 1 is not of type 'function'.");
+    }
+    const o = this.o;
+    const db = o.store.db;
+    // Operations issued before it belong outside the savepoint, and those issued inside it, inside.
+    this.flushOps();
+    // Savepoints with one name nest: SQLite takes the innermost.
+    db.run("savepoint _tear_sync");
+    this.syncDepth += 1;
+    try {
+      const out = closure();
+      this.flushOps();
+      db.run("release savepoint _tear_sync");
+      return out;
+    } catch (err) {
+      // After ctx.abort() the object was reset, and its transaction rolled back with it.
+      if (o.generation === this.gen) {
+        this.flushOps();
+        if (db.inTransaction) {
+          db.run("rollback to savepoint _tear_sync");
+          db.run("release savepoint _tear_sync");
+        }
+      }
+      throw err;
+    } finally {
+      this.syncDepth -= 1;
+      if (this.syncDepth === 0 && this.syncAlarmDirty) {
+        this.syncAlarmDirty = false;
+        // A queued alarm is stored as running: if it still is, the change was rolled back.
+        if (o.generation === this.gen && o.store.alarm()?.running !== true) o.unqueueAlarm();
+      }
+    }
+  }
+
+  /** Completes the operations issued so far now, in order, ahead of synchronous SQL. */
+  private flushOps(): void {
+    const o = this.o;
+    if (o.ops.length === 0) return;
+    while (o.ops.length > 0) o.ops.shift()!();
+    o.kick();
+  }
+
   /** The stored alarm was deleted or moved: one queued at the gate is stale (inside a transaction, once it commits). */
   private alarmChanged(): void {
     if (this.inTransaction) this.alarmDirty = true;
+    else if (this.syncDepth > 0) this.syncAlarmDirty = true;
     else this.o.unqueueAlarm();
   }
 
@@ -476,9 +533,9 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   get sql(): SqlStorage {
-    const o = this.o;
-    const store = o.store;
+    const store = this.o.store;
     const live = () => this.live();
+    const flushOps = () => this.flushOps();
     return {
       get databaseSize(): number {
         live();
@@ -486,10 +543,7 @@ export class GatedStorage implements DurableObjectStorage {
       },
       exec<Row>(query: string, ...bindings: SQLQueryBindings[]): SqlCursor<Row> {
         live();
-        if (o.ops.length > 0) {
-          while (o.ops.length > 0) o.ops.shift()!();
-          o.kick();
-        }
+        flushOps();
         const run = store.exec<Row>(query, bindings);
         return cursor(run.rows, run.rawRows, run.columnNames, run.rowsRead, run.rowsWritten);
       },

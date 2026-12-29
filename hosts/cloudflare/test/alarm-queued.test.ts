@@ -100,6 +100,31 @@ describe("an alarm queued behind a closed gate, and a transaction that changes i
   }
 });
 
+describe("an alarm queued behind a closed gate, and a transactionSync that changes it", () => {
+  const at = T0_MS + 1000;
+  const later = T0_MS + 3000;
+  for (const [then, how, fired] of [
+    ["then=delete", "throw", at],
+    [`then=set&at=${later}`, "throw", at],
+    ["then=delete", "commit", null],
+    [`then=set&at=${later}`, "commit", later],
+  ] as const) {
+    test(`${fired === null ? "never fires" : `fires once, at ${fired === at ? "its own" : "the new"} time`} (${then.split("&")[0]}, ${how})`, async () => {
+      rig.send(`/fid/a/alarm-set?at=${at}`);
+      await rig.run();
+      rig.send(`/fid/a/bcw-sync-alarm?${then}&how=${how}`);
+      await rig.run();
+      await rig.timers(NODE, T0 + 1000n * MS);
+      expect(rig.platform.inspect(NODE)!.queued).toEqual(["alarm do:Fid/*"]);
+      rig.pay(rig.payments[0]!);
+      expect((await rig.run()).every((r) => r.ok)).toBe(true);
+      await rig.timers(NODE, T0 + 3000n * MS);
+      await rig.timers(NODE, T0 + 10_000n * MS);
+      expect(log).toEqual(fired === null ? ["bcw:done"] : ["bcw:done", `alarm:${fired}`]);
+    });
+  }
+});
+
 describe("storage operations not awaited, then sql.exec", () => {
   test("deleteAll() clears the file before the next sql.exec runs", async () => {
     const c = rig.send("/fid/s/delete-all-then-sql");
