@@ -20,7 +20,10 @@
   if (isDetWorker) W.__tearIsDetWorker = true;
   const define = (o, k, v) => Object.defineProperty(o, k, { value: v, configurable: true, writable: true, enumerable: false });
   const getter = (o, k, g) => Object.defineProperty(o, k, { get: g, configurable: true, enumerable: true });
-  const RealDate = W.Date, OrigDateNow = RealDate.now.bind(RealDate), RealURL = W.URL, RealBlob = W.Blob, RealFile = W.File;
+  const RealDate = W.Date, OrigDateNow = RealDate.now.bind(RealDate), RealURL = W.URL, RealURLSearchParams = W.URLSearchParams, RealBlob = W.Blob, RealFile = W.File;
+  const wellFormed = Function.prototype.call.bind(String.prototype.toWellFormed);
+  const rawUspToString = Function.prototype.call.bind(RealURLSearchParams.prototype.toString);
+  const uspText = (body) => { try { return wellFormed(rawUspToString(body)); } catch { return wellFormed(String(body.toString())); } };
   const RealHeaders = W.Headers, RealRequest = W.Request, RealResponse = W.Response, RealXHR = W.XMLHttpRequest;
   const RealReadableStream = W.ReadableStream, rawFetch = W.fetch.bind(W), rawSetTimeout = W.setTimeout.bind(W), enc = new TextEncoder(), dec = new TextDecoder();
   const objTag = (v) => Object.prototype.toString.call(v);
@@ -1473,15 +1476,28 @@
   let macRafSeq = 1, timerSeq = 1, hasObservers = false;
   const ownTimerOrder = { nextSeq: 1, heldRealms: new Set() };
   const timerRoots = topRoot === topWin ? [topWin] : [topRoot, topWin];
+  // Opaque-origin frames have no Navigation API, but `beforeunload` fires at the same point.
+  // It only ends batching: nothing tells when a mailto: link or stop() ends the navigation,
+  // so timers held until then could be stuck. Chromium skips it without a body, and
+  // document.open() removes the listener, so batch only while the parsed body is in place.
+  let parsedBody;
+  if (W.origin === "null") {
+    W.addEventListener("DOMContentLoaded", () => { if (parsedBody === undefined) parsedBody = W.document.body; });
+    W.addEventListener("beforeunload", (event) => { if (event.isTrusted) parsedBody = null; });
+  }
   const timerRealm = {
     heldTimers, release: releaseHeld, live: timerRealmIsLive, navigating: timerNavigationPending,
-    canBatch: () => isDetWorker || timerNavigation?.currentEntry != null,
+    canBatch: () => isDetWorker || timerNavigation?.currentEntry != null ||
+      (parsedBody != null && W.document.body === parsedBody),
   };
   let heldOrder = null;
   const timerNavigation = W.navigation;
   let departingNavigation = null;
+  // Other schemes, such as mailto:, normally leave the document in place, and no event says so.
+  const replacesDocument = /^(https?|blob|data|about|file):/;
   timerNavigation?.addEventListener("navigate", (event) => {
-    if (event.isTrusted && !event.destination.sameDocument && event.downloadRequest === null) departingNavigation = event;
+    if (event.isTrusted && !event.destination.sameDocument && event.downloadRequest === null &&
+        replacesDocument.test(event.destination.url)) departingNavigation = event;
   });
   const endTimerNavigation = (event) => { if (event.isTrusted) departingNavigation = null; };
   timerNavigation?.addEventListener("navigateerror", endTimerNavigation);
@@ -1637,7 +1653,7 @@
     const timer = readyHeldTimer(targetMs);
     if (timer === null) return false;
     const { realm, due } = timer;
-    // The Navigation API can be disabled, such as in an opaque-origin frame.
+    // Without a way to see the document leave, release one timer per evaluation.
     if (realm.canBatch()) {
       const other = oldestHeldTimer(realm);
       let count = 0;
@@ -1670,7 +1686,7 @@
         addReaderListener.call(reader, "loadend", (event) => {
           // The previous timer's microtasks can cancel the next timer or navigate.
           const timer = readyHeldTimer(targetMs);
-          if (timer?.realm === realm && timer.due === due) {
+          if (timer?.realm === realm && timer.due === due && realm.canBatch()) {
             realm.release(timer, targetMs);
           } else {
             stopTimerBatch.call(event);
@@ -1920,6 +1936,7 @@
     return res;
   }
 
+  // Text goes out as Unicode, as in Chromium: half a surrogate pair becomes U+FFFD.
   async function encodeBody(body, headers) {
     if (body == null) return { body: null, headers };
     if (isCrossFormData(body)) {
@@ -1927,8 +1944,8 @@
       if (!h.has("content-type")) h.set("content-type", f.ct);
       return { body: { bytes: b64Of(new Uint8Array(await f.blob.arrayBuffer())) }, headers: h };
     }
-    if (typeof body === "string") return { body: { text: body }, headers };
-    if (isCrossURLSearchParams(body)) return { body: { text: body.toString() }, headers };
+    if (typeof body === "string") return { body: { text: wellFormed(body) }, headers };
+    if (isCrossURLSearchParams(body)) return { body: { text: uspText(body) }, headers };
     if (isCrossBlob(body)) return { body: { bytes: b64Of(new Uint8Array(await body.arrayBuffer())) }, headers };
     if (isCrossArrayBuffer(body)) return { body: { bytes: b64Of(new Uint8Array(body)) }, headers };
     if (ArrayBuffer.isView(body)) return { body: { bytes: b64Of(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)) }, headers };
@@ -1937,7 +1954,7 @@
       for (;;) { const { done, value } = await r.read(); if (done) break; chunks.push(ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value)); }
       return { body: { bytes: b64Of(new Uint8Array(await new RealBlob(chunks).arrayBuffer())) }, headers };
     }
-    return { body: { text: String(body) }, headers };
+    return { body: { text: wellFormed(String(body)) }, headers };
   }
 
   W.fetch = function fetch(input, init) {
@@ -2027,7 +2044,7 @@
   };
   /** The content type and size of a request body, as `[type, bytes]`; a type is only sent if the page set none. */
   const bodyInfo = (body) => {
-    if (isCrossURLSearchParams(body)) return ["application/x-www-form-urlencoded;charset=UTF-8", enc.encode(body.toString()).length];
+    if (isCrossURLSearchParams(body)) return ["application/x-www-form-urlencoded;charset=UTF-8", enc.encode(uspText(body)).length];
     if (isCrossBlob(body)) return [body.type, body.size];
     if (isCrossArrayBuffer(body) || ArrayBuffer.isView(body)) return ["", body.byteLength];
     if (isCrossReadableStream(body)) return ["", 0];
@@ -2128,9 +2145,12 @@
     }
 
     open(method, url) {
+      const m = String(method);
+      if (/[^\0-\xff]/.test(m)) throw new TypeError("Failed to execute 'open' on 'XMLHttpRequest': String contains non ISO-8859-1 code point.");
+      if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(m)) throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': '" + m + "' is not a valid HTTP method.", "SyntaxError");
       const u = new RealURL(String(url), W.location.href); u.hash = "";
       this._drop("aborted"); this._clear();
-      this._m = String(method).toUpperCase(); this._u = u.href; this._h = new RealHeaders();
+      this._m = m.toUpperCase(); this._u = u.href; this._h = new RealHeaders();
       if (this.readyState !== 1) this._state(1);
     }
     setRequestHeader(k, v) {
@@ -2340,15 +2360,16 @@
 
   class TearWebSocket extends EventTarget {
     constructor(url, protocols) {
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'WebSocket': 1 argument required, but only 0 present.");
       super();
       let u;
-      try { u = new RealURL(String(url), W.location.href); } catch { throw new DOMException("Failed to construct 'WebSocket': The URL '" + url + "' is invalid.", "SyntaxError"); }
+      try { u = new RealURL(String(url), W.location.href); } catch { throw new DOMException("Failed to construct 'WebSocket': The URL '" + wellFormed(String(url)) + "' is invalid.", "SyntaxError"); }
       if (u.protocol === "http:") u.protocol = "ws:"; else if (u.protocol === "https:") u.protocol = "wss:";
       if (u.protocol !== "ws:" && u.protocol !== "wss:") throw new DOMException("Invalid WebSocket scheme", "SyntaxError");
       if (u.href.includes("#")) throw new DOMException("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash.slice(1) + "'). Fragment identifiers are not allowed in WebSocket URLs.", "SyntaxError");
       const list = protocols === undefined ? [] : protocols !== null && (typeof protocols === "object" || typeof protocols === "function") && protocols[Symbol.iterator] != null ? Array.from(protocols, String) : [String(protocols)];
       for (const p of list) {
-        if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p)) throw new DOMException("Failed to construct 'WebSocket': The subprotocol '" + p + "' is invalid.", "SyntaxError");
+        if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p)) throw new DOMException("Failed to construct 'WebSocket': The subprotocol '" + wellFormed(p) + "' is invalid.", "SyntaxError");
       }
       if (new Set(list).size < list.length) throw new DOMException("Failed to construct 'WebSocket': A subprotocol is duplicated.", "SyntaxError");
       this.url = u.href; this.readyState = 0; this.protocol = ""; this.extensions = ""; this.bufferedAmount = 0; this._binary = "blob";
@@ -2366,6 +2387,7 @@
     set binaryType(v) { v = String(v); if (v === "blob" || v === "arraybuffer") this._binary = v; }
     _pump() { while (this._q.length && this._q[0].p !== null) out(this._conn, this._to, this._q.shift().p); }
     send(data) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.");
       if (this.readyState === 0) throw new DOMException("WebSocket is still CONNECTING", "InvalidStateError");
       if (this.readyState !== 1) {
         // Never sent, and never leaves the buffer.
@@ -2377,7 +2399,7 @@
         track(data.arrayBuffer()).then((b) => { it.p = { kind: "ws-message", body: { bytes: b64Of(new Uint8Array(b)) } }; this._pump(); });
         return;
       }
-      const body = isCrossArrayBuffer(data) ? { bytes: b64Of(new Uint8Array(data)) } : ArrayBuffer.isView(data) ? { bytes: b64Of(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) } : { text: String(data) };
+      const body = isCrossArrayBuffer(data) ? { bytes: b64Of(new Uint8Array(data)) } : ArrayBuffer.isView(data) ? { bytes: b64Of(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) } : { text: wellFormed(String(data)) };
       this._q.push({ p: { kind: "ws-message", body } }); this._pump();
     }
     close(code, reason) {
@@ -2387,7 +2409,7 @@
         if (n !== 1000 && !(n >= 3000 && n <= 4999)) throw new DOMException("Invalid close code", "InvalidAccessError");
         code = n;
       }
-      reason = reason === undefined ? "" : String(reason);
+      reason = reason === undefined ? "" : wellFormed(String(reason));
       if (enc.encode(reason).length > 123) throw new DOMException("Close reason too long", "SyntaxError");
       if (this.readyState >= 2) return;
       if (this.readyState === 0) { this.readyState = 2; conns.delete(this._conn); out(this._conn, this._to, { kind: "reset", reason: "aborted" }); queueMicrotask(() => { this.readyState = 3; fire(this, new Event("error")); fire(this, new CloseEvent("close", { code: 1006, reason: "", wasClean: false })); }); return; }
