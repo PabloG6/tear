@@ -277,6 +277,7 @@ interface DoNode {
   held: { readonly m: Message; readonly w: number }[];
   kick: () => void;
   unqueueAlarm: () => void;
+  alarmQueued: () => boolean;
   hasAlarm: () => boolean;
   kickScheduled: boolean;
   generation: number;
@@ -897,7 +898,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     }
     const d = t.dos.get(node);
     if (d === undefined) return null;
-    const alarm = d.store.pendingAlarmNs();
+    const alarm = this.nextAlarmNs(d);
     if (!d.wire.hasPausedPumps) return alarm;
     const now = t.clock.nowNs();
     return alarm === null || now < alarm ? now : alarm;
@@ -1396,6 +1397,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       held: [],
       kick: () => {},
       unqueueAlarm: () => {},
+      alarmQueued: () => false,
       hasAlarm: () => true,
       kickScheduled: false,
       generation: 0,
@@ -1413,6 +1415,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       starts: 0,
     };
     d.kick = () => this.kick(t, d);
+    d.alarmQueued = () => d.inbox.some((e) => e.kind === "alarm");
     d.unqueueAlarm = () => {
       const stored = d.store.alarm()?.alarmNs;
       d.inbox = d.inbox.filter((e) => e.kind !== "alarm" || e.alarmNs === stored);
@@ -1453,15 +1456,22 @@ export class CloudflarePlatform implements PlatformAdapter {
     this.releaseHeld(t, d);
   }
 
+  /**
+   * When the next alarm fires. Not while one waits at the gate: a transaction still open may have
+   * moved it, and its commit drops the one that waits, or its rollback puts it back.
+   */
+  private nextAlarmNs(d: DoNode): bigint | null {
+    return d.alarmQueued() ? null : d.store.pendingAlarmNs();
+  }
+
   private alarmDue(t: Trial, d: DoNode): boolean {
-    const at = d.store.pendingAlarmNs();
+    const at = this.nextAlarmNs(d);
     return at !== null && at <= t.clock.nowNs();
   }
 
-  /** The alarm fired: it's no longer pending (`getAlarm()` is null) and waits at the gate, once. */
+  /** The alarm fired: it's no longer pending and waits at the gate, once. */
   private queueAlarm(d: DoNode): void {
     d.store.markRunning();
-    if (d.inbox.some((e) => e.kind === "alarm")) return;
     d.inbox.push({ id: d.nextEvent++, kind: "alarm", label: `alarm do:${d.className}/*`, alarmNs: d.store.alarm()!.alarmNs });
   }
 

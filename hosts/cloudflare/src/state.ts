@@ -151,6 +151,7 @@ export interface GatedObject {
   readonly writes: WriteLog;
   readonly kick: () => void;
   readonly unqueueAlarm: () => void;
+  readonly alarmQueued: () => boolean;
   readonly hasAlarm: () => boolean;
   readonly ops: Array<() => void>;
   readonly tx: { owner: object | null; waiters: Array<() => void> };
@@ -426,9 +427,10 @@ export class GatedStorage implements DurableObjectStorage {
         if (db.inTransaction) db.run("rollback");
       }
       o.writes.confirmed = commitId;
-      o.tx.owner = null;
-      for (const wake of o.tx.waiters.splice(0)) wake();
     });
+    // Operations complete in order, so those from here on queue behind the commit.
+    o.tx.owner = null;
+    for (const wake of o.tx.waiters.splice(0)) wake();
     return out;
   }
 
@@ -498,7 +500,8 @@ export class GatedStorage implements DurableObjectStorage {
   getAlarm(): Promise<number | null> {
     return this.op(() => {
       const row = this.o.store.alarm();
-      return row === null || row.running ? null : Number(row.alarmNs / 1_000_000n);
+      // One that waits at the gate is marked running, but `alarm()` hasn't started.
+      return row === null || (row.running && !this.o.alarmQueued()) ? null : Number(row.alarmNs / 1_000_000n);
     });
   }
 

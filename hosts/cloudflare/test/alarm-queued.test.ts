@@ -160,6 +160,47 @@ describe("a queued alarm, and a transaction inside a transaction() that changes 
               }
         });
 
+  // Checked against workerd: the time a transaction() moves the alarm to can come due before it ends.
+  for (const via of ["txn", "sync", "nested"])
+    for (const [when, to] of [["already past", T0_MS + 500], ["just the same", at], ["that comes due meanwhile", T0_MS + 2000], ["still to come", later]] as const)
+      for (const ends of ["commit", "throw"])
+        test(`moved through ${via} to a time ${when}, in a transaction() that then waits (${ends})`, async () => {
+          rig.send(`/fid/a/alarm-set?at=${at}`);
+          await rig.run();
+          rig.send(`/fid/a/bcw-moved-alarm?${new URLSearchParams({ via, at: String(to), ends })}`);
+          await rig.run();
+          await rig.timers(NODE, T0 + 1000n * MS);
+          expect(rig.platform.inspect(NODE)!.queued).toEqual(["alarm do:Fid/*"]);
+          rig.pay(rig.payments[0]!);
+          await rig.run();
+          await rig.timers(NODE, T0 + 2000n * MS);
+          expect(rig.platform.inspect(NODE)!.queued).toEqual(["alarm do:Fid/*"]);
+          // One waits already, so none is offered as due now: the switch would fire it forever.
+          const offered = rig.platform.nextTimerNs(NODE);
+          expect(offered === null || offered > T0 + 2000n * MS).toBe(true);
+          rig.pay(rig.payments[0]!);
+          expect((await rig.run()).every((r) => r.ok)).toBe(true);
+          const next = rig.platform.nextTimerNs(NODE);
+          if (next !== null) await rig.timers(NODE, next > T0 + 2000n * MS ? next : T0 + 2000n * MS);
+          await rig.timers(NODE, T0 + 10_000n * MS);
+          // Once: at its new time, or as soon as the gate opens if that has passed (or was undone).
+          expect(log).toEqual([`getAlarm:${to}`, "bcw:done", `alarm:${ends === "commit" && to === later ? later : T0_MS + 2000}`]);
+        });
+
+  for (const via of ["sync", "nested"])
+    test(`getAlarm() still gives its time after ${via} moved it and threw`, async () => {
+      rig.send(`/fid/a/alarm-set?at=${at}`);
+      await rig.run();
+      rig.send(`/fid/a/bcw-moved-alarm?${new URLSearchParams({ via, at: String(later), undo: "1" })}`);
+      await rig.run();
+      await rig.timers(NODE, T0 + 1000n * MS);
+      rig.pay(rig.payments[0]!);
+      await rig.run();
+      rig.pay(rig.payments[0]!);
+      await rig.run();
+      expect(log).toEqual([`getAlarm:${at}`, "bcw:done", `alarm:${at}`]);
+    });
+
   test("one that comes due inside an inner transaction() that throws keeps its place in the queue", async () => {
     rig.send(`/fid/a/alarm-set?at=${at}`);
     await rig.run();

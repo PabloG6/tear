@@ -24,6 +24,7 @@ describe("transactionSync", () => {
     ["put-before", { result: "undo", rows: "", k: 1 }],
     ["in-transaction", { result: null, rows: "ac", k: null }],
     ["transaction-throws", { result: "undo", rows: "", k: null }],
+    ["put-after-transaction", { result: null, rows: "a", k: null }],
     ["constraint", { result: "UNIQUE constraint failed: s.k: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)", rows: "", k: null }],
     ["no-closure", { result: "Failed to execute 'transactionSync' on 'DurableObjectStorage': parameter 1 is not of type 'function'.", rows: "", k: null }],
   ] as const) {

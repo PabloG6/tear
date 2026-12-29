@@ -112,6 +112,12 @@ async function txnSync(storage: DurableObjectState["storage"], name: string): Pr
         }
       }),
     "transaction-throws": () => storage.transaction(async () => (storage.transactionSync(() => add("a")), fail())),
+    "put-after-transaction": async () => {
+      await storage.transaction(async () => add("a"));
+      const put = storage.put("k", 1);
+      storage.transactionSync(() => void storage.delete("k"));
+      await put;
+    },
     "no-closure": () => storage.transactionSync(undefined as never),
   };
   storage.sql.exec("create table s (k text primary key)");
@@ -243,6 +249,32 @@ export class Fid {
           } catch {
             // Rolled back.
           }
+        });
+        log.push("bcw:done");
+        return new Response("ok");
+      case "/bcw-moved-alarm":
+        // Behind a closed gate, a transaction() moves the alarm that waits there, then awaits a fetch.
+        await this.state.blockConcurrencyWhile(async () => {
+          const wait = () => fetch(`${this.env.PAYMENTS_URL}/charge`, { method: "POST" });
+          await wait();
+          await storage
+            .transaction(async (txn) => {
+              const at = Number(q.get("at"));
+              const undo = () => {
+                if (q.has("undo")) throw new Error("undo inner");
+              };
+              try {
+                if (q.get("via") === "sync") storage.transactionSync(() => (void storage.setAlarm(at), undo()));
+                else if (q.get("via") === "nested") await storage.transaction((inner) => inner.setAlarm(at).then(undo));
+                else await txn.setAlarm(at);
+              } catch {
+                // The inner one rolled back.
+              }
+              await wait();
+              log.push(`getAlarm:${await txn.getAlarm()}`);
+              if (q.get("ends") === "throw") throw new Error("undo");
+            })
+            .catch(() => {});
         });
         log.push("bcw:done");
         return new Response("ok");
