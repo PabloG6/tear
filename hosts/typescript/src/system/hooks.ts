@@ -136,7 +136,7 @@ export interface NetTarget {
   /** `Bun.serve(options)`: registers the node's inbound side and returns a stand-in server. */
   captureServe(options: unknown): unknown;
   /** `new WebSocket(url, protocols)`: an in-band client socket, or throws an escape. */
-  webSocket?(url: string, protocols: string[]): object;
+  webSocket?(url: string, protocols: string[], headers?: Headers): object;
   /** `node:http(s)` `request`/`get`: an in-band `ClientRequest`, or throws an escape. */
   httpRequest?(module: "node:http" | "node:https", get: boolean, args: unknown[]): unknown;
   /** `node:http(s)` `createServer`: a stand-in server whose `listen` binds nothing. */
@@ -1795,8 +1795,11 @@ function install(s: HookState): Saved[] {
       const t = currentNetTarget();
       if (t !== null) {
         if (t.webSocket === undefined) throw t.escape("WebSocket", String(url));
-        const list = typeof protocols === "string" ? [protocols] : Array.isArray(protocols) ? protocols : [];
-        return t.webSocket(String(url), list);
+        // Bun and Node (undici) also take an options object: `{ headers, protocols }`.
+        const init = typeof protocols === "object" && protocols !== null && !Array.isArray(protocols) ? protocols : {};
+        const wanted = typeof protocols === "string" || Array.isArray(protocols) ? protocols : ((init["protocols"] ?? init["protocol"] ?? []) as string | string[]);
+        const list = typeof wanted === "string" ? [wanted] : wanted;
+        return t.webSocket(String(url), list, new Headers((init["headers"] ?? undefined) as Record<string, string> | undefined));
       }
       refuseOffTurn(c, "WebSocket", String(url));
       if (c !== null && !hasRing1TrafficPolicy()) throw escapeOn(c, "unhooked-traffic", `new WebSocket(${String(url)})`);

@@ -1066,7 +1066,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   /** `new WebSocket(url, protocols)` in-band, or an escape for a destination outside the system. */
-  webSocket(url: string, protocols: string[]): object {
+  webSocket(url: string, protocols: string[], headers = new Headers()): object {
     const route = this.route(url);
     if (route === undefined || !/^wss?:/.test(url)) throw this.escape("WebSocket", url);
     const conn = `${this.nodeName()}/${this.nextConn++}`;
@@ -1074,8 +1074,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
     const ws =
       engine === "node"
-        ? new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, "blob")
-        : new TearBunClientWebSocket(this.wsPort, conn, route.name, url, protocols, "nodebuffer");
+        ? new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, "blob", headers)
+        : new TearBunClientWebSocket(this.wsPort, conn, route.name, url, protocols, "nodebuffer", headers);
     this.wsClients.set(conn, ws);
     return ws;
   }
@@ -1087,7 +1087,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
 
   /** The `ws` package's `WebSocket` client, as the shim over the in-band `WebSocket`. */
   wsClient(args: unknown[]): object {
-    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined);
+    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined, args[2] as { headers?: Record<string, string> } | undefined);
   }
 
   captureWsServer(server: WsServer): void {
@@ -1367,14 +1367,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const httpUrl = m.url.replace(/^ws(s?):/, "http$1:");
     const key = Buffer.from(m.conn.padEnd(16, "=").slice(0, 16)).toString("base64");
     const parsedUrl = new URL(httpUrl);
-    const headers: Record<string, string> = {
-      upgrade: "websocket",
-      connection: "Upgrade",
-      "sec-websocket-version": "13",
-      "sec-websocket-key": key,
-      host: parsedUrl.host,
-    };
-    if (m.protocols.length > 0) headers["sec-websocket-protocol"] = m.protocols.join(", ");
+    const headers = webHeaders({ host: parsedUrl.host, ...m.headers });
+    headers.set("upgrade", "websocket");
+    headers.set("connection", "Upgrade");
+    headers.set("sec-websocket-version", "13");
+    headers.set("sec-websocket-key", key);
+    if (m.protocols.length > 0) headers.set("sec-websocket-protocol", m.protocols.join(", "));
     const shim = this.wsShimServers.find((w) => w.accepts(parsedUrl));
     if (shim !== undefined) {
       const check = shim.ownCheck();
@@ -1382,7 +1380,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       const req = incoming({
         method: "GET",
         url: parsedUrl.pathname + parsedUrl.search,
-        headers: new Headers(headers),
+        headers,
       });
       (req.socket as { encrypted: boolean }).encrypted = parsedUrl.protocol === "https:";
       req.complete = true;

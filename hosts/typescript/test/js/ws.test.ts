@@ -416,6 +416,30 @@ describe("the client WebSocket", () => {
     }
   });
 
+  test("the handshake carries the client's own headers, from the global and from ws", async () => {
+    const h = track(
+      drive(
+        js<null, { kind: string }>({
+          runtime: builtins(),
+          start: () => null,
+          act: (_app, a) => {
+            const headers = { Authorization: "Bearer t" };
+            if (a.kind === "global") new (WebSocket as unknown as new (url: string, init: object) => WebSocket)("ws://server.tear.test/x", { headers, protocols: ["v1"] });
+            else if (a.kind === "ws") new WsSocket("ws://server.tear.test/x", "v1", { headers });
+            else new WebSocket("ws://server.tear.test/x", "v1");
+            return "ok";
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await h.open());
+    for (const kind of ["global", "ws"]) {
+      expect(ok(await h.act({ kind })).out).toMatchObject([{ kind: "ws-open", protocols: ["v1"], headers: { authorization: "Bearer t" } }]);
+    }
+    expect(ok(await h.act({ kind: "plain" })).out[0]).not.toHaveProperty("headers");
+  });
+
   test("terminate() is on Bun's global WebSocket only, and closes it with 1006 after the call returns", async () => {
     for (const engine of ["node", "bun"] as const) {
       for (const state of ["connecting", "open"] as const) {
@@ -470,6 +494,8 @@ describe("Bun.serve's websocket handlers", () => {
               fetch(req, server) {
                 const url = new URL(req.url);
                 if (opts.refuse) return new Response("no", { status: 403 });
+                const token = req.headers.get("authorization");
+                if (token !== null) log.push(["token", token, req.headers.get("upgrade")]);
                 if (url.pathname === "/room" && server.upgrade(req, { data: { user: url.searchParams.get("user") ?? "anon" } })) return undefined;
                 return new Response("not a socket", { status: 400 });
               },
@@ -511,6 +537,17 @@ describe("Bun.serve's websocket handlers", () => {
       { conn: "client/0", from: "server", to: "client", kind: "ws-message", body: { text: "welcome ann" } },
     ]);
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["open", "ann", 1]]);
+  });
+
+  test("the upgrade request has the handshake's own headers", async () => {
+    const h = server();
+    ok(await h.open());
+    const open = ws.open("client/0", "client", "server", "ws://server.tear.test/room?user=ann");
+    ok(await h.deliver({ ...open, headers: { authorization: "Bearer t" } } as Message));
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([
+      ["token", "Bearer t", "websocket"],
+      ["open", "ann", 1],
+    ]);
   });
 
   test("frames reach the message handler; publish skips the sender; server.publish reaches everyone", async () => {

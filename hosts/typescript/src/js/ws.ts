@@ -10,6 +10,7 @@
  */
 import { EventEmitter } from "node:events";
 import { SystemFailure } from "../system/contract.ts";
+import { handshakeHeaders } from "../system/headers.ts";
 import type { Body, Message, WireMessage } from "../system/protocol.ts";
 
 /** What the sockets need from the platform. */
@@ -206,6 +207,7 @@ export class TearClientWebSocket extends EventTarget {
     url: string,
     protocols: readonly string[],
     binaryType: TearClientWebSocket["binaryType"],
+    headers = new Headers(),
   ) {
     super();
     this.port = port;
@@ -213,7 +215,7 @@ export class TearClientWebSocket extends EventTarget {
     this.to = to;
     this.url = url;
     this.binaryType = binaryType;
-    port.send({ conn, from: port.node(), to, kind: "ws-open", url, protocols: [...protocols] });
+    port.send({ conn, from: port.node(), to, kind: "ws-open", url, protocols: [...protocols], ...handshakeHeaders(headers) });
   }
 
   send(data: Frame): void {
@@ -653,14 +655,14 @@ export class WsSocket extends EventEmitter {
   };
   private closePending = false; // ws stays CLOSING until close fires
 
-  constructor(address: string | URL | { server: TearServerWebSocket }, protocols?: string | string[]) {
+  constructor(address: string | URL | { server: TearServerWebSocket }, protocols?: string | string[], options?: { headers?: Record<string, string> }) {
     super();
     if (typeof address === "object" && address !== null && "server" in address) {
       this.inner = address.server;
       return;
     }
-    const WS = globalThis.WebSocket as unknown as new (url: string, protocols?: string | string[]) => TearClientWebSocket;
-    const client = new WS(String(address), protocols);
+    const WS = globalThis.WebSocket as unknown as new (url: string, protocols?: string | string[] | object) => TearClientWebSocket;
+    const client = new WS(String(address), options?.headers === undefined ? protocols : { protocols, headers: options.headers });
     this.inner = client;
     client.binaryType = "nodebuffer";
     this.closePending = true;

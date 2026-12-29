@@ -68,6 +68,7 @@ const messages: Message[] = [
   { ...base, kind: "enqueue", queue: "emails", body: { text: "welcome" } },
   { ...base, kind: "request", method: "GET", url: "http://server.tear.test/forward", headers: {}, body: null, cf: true },
   { ...base, kind: "ws-open", url: "ws://server.tear.test/forward", protocols: [], cf: true },
+  { ...base, kind: "ws-open", url: "ws://server.tear.test/forward", protocols: [], headers: { authorization: "Bearer t" } },
 ];
 
 const call: OpenCall = {

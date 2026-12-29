@@ -426,8 +426,10 @@ function idHexFromName(className: string, name: string): string {
 
 function toRequest(msg: Extract<WireMessage, { kind: "request" | "ws-open" }>, signal?: AbortSignal, withCf = false): Request {
   if (msg.kind === "ws-open") {
-    const headers: Record<string, string> = { upgrade: "websocket", connection: "Upgrade" };
-    if (msg.protocols.length > 0) headers["sec-websocket-protocol"] = msg.protocols.join(", ");
+    const headers = webHeaders(msg.headers ?? {});
+    headers.set("upgrade", "websocket");
+    headers.set("connection", "Upgrade");
+    if (msg.protocols.length > 0) headers.set("sec-websocket-protocol", msg.protocols.join(", "));
     const req = new Request(msg.url, { method: "GET", headers, signal });
     return withCf ? attachCf(req) : req;
   }

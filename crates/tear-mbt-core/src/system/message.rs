@@ -214,6 +214,9 @@ pub enum MessageKind {
         url: String,
         #[serde(default)]
         protocols: Vec<String>,
+        /// The handshake's own headers (`authorization`, `cookie`), without the WebSocket ones.
+        #[serde(default, skip_serializing_if = "Headers::is_empty")]
+        headers: Headers,
         #[serde(default, skip_serializing_if = "is_false")]
         cf: bool,
     },
@@ -829,6 +832,14 @@ mod wire_tests {
             json!({ "conn": "a/5", "from": "a", "to": "b", "kind": "ws-open", "url": "ws://b/", "protocols": [], "cf": true }),
         );
         assert_eq!(ws_cf["cf"], json!(true));
+        assert!(ws_cf.get("headers").is_none(), "{ws_cf}");
+        let ws_headers = wire(
+            json!({ "conn": "a/7", "from": "a", "to": "b", "kind": "ws-open", "url": "ws://b/", "protocols": [], "headers": { "authorization": "Bearer t" } }),
+        );
+        assert_eq!(
+            ws_headers["headers"],
+            json!({ "authorization": "Bearer t" })
+        );
         let ws_ping = wire(
             json!({ "conn": "a/6", "from": "a", "to": "b", "kind": "ws-ping" }),
         );

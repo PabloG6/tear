@@ -16,6 +16,15 @@ export function headerMapOf(h: Headers): HeaderMap {
   return out;
 }
 
+/**
+ * A WebSocket handshake's own headers (`authorization`, `cookie`), as a `ws-open` carries them:
+ * without the ones that make it a handshake, which the receiver writes itself.
+ */
+export function handshakeHeaders(h: Headers): { headers?: HeaderMap } {
+  const own = Object.entries(headerMapOf(h)).filter(([k]) => k !== "upgrade" && k !== "connection" && !k.startsWith("sec-websocket-"));
+  return own.length === 0 ? {} : { headers: Object.fromEntries(own) };
+}
+
 /** A message's header map as web `Headers`, every value appended in order. */
 export function webHeaders(m: HeaderMap): Headers {
   const out = new Headers();
