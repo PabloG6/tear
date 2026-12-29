@@ -15,7 +15,7 @@ import { isRing1Active } from "../system/tear-shm.ts";
 import { thrownMessage } from "../system/thrown.ts";
 import { type HeaderMap, type Message, type NodeInfo, type Schedule, type ScheduleLog, type SystemEvent, type SystemOpenRequest, type WireMessage, emptyLog } from "../system/protocol.ts";
 import { serveSystem, SystemHostDispatcher } from "../system/dispatcher.ts";
-import { headerMapOf, headerOf, webHeaders } from "../system/headers.ts";
+import { headerMapOf, headerOf, protocolsOf, webHeaders } from "../system/headers.ts";
 import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
 import { fetchResetError } from "./http-reset.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
@@ -1072,6 +1072,9 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const conn = `${this.nodeName()}/${this.nextConn++}`;
     // The configured engine's default; without one, that of the runtime this host runs on.
     const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
+    // Asked for in the header and as an argument: Bun sends the header's, Node both.
+    const inHeader = protocolsOf(headers.get("sec-websocket-protocol"));
+    if (inHeader.length > 0) protocols = engine === "node" ? [...inHeader, ...protocols] : inHeader;
     const ws =
       engine === "node"
         ? new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, "blob", headers)
@@ -1087,7 +1090,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
 
   /** The `ws` package's `WebSocket` client, as the shim over the in-band `WebSocket`. */
   wsClient(args: unknown[]): object {
-    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined, args[2] as { headers?: Record<string, string> } | undefined);
+    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined, args[2] as ConstructorParameters<typeof WsSocket>[2]);
   }
 
   captureWsServer(server: WsServer): void {
@@ -1367,7 +1370,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const httpUrl = m.url.replace(/^ws(s?):/, "http$1:");
     const key = Buffer.from(m.conn.padEnd(16, "=").slice(0, 16)).toString("base64");
     const parsedUrl = new URL(httpUrl);
-    const headers = webHeaders({ host: parsedUrl.host, ...m.headers });
+    const headers = webHeaders(m.headers ?? {});
+    if (!headers.has("host")) headers.set("host", parsedUrl.host);
     headers.set("upgrade", "websocket");
     headers.set("connection", "Upgrade");
     headers.set("sec-websocket-version", "13");

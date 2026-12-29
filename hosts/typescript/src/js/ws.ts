@@ -631,6 +631,11 @@ export class TearServerWebSocket<Data = unknown> {
 // ---------------------------------------------------------------------------------------------
 // The `ws` package, shimmed
 
+/** What the shim reads of `ws`'s client options. */
+interface WsClientOptions {
+  headers?: Record<string, string | number | readonly string[]>;
+}
+
 /** A `ws`-style socket over an in-band connection (server side, or wrapping a client). */
 export class WsSocket extends EventEmitter {
   static readonly CONNECTING = CONNECTING;
@@ -655,14 +660,21 @@ export class WsSocket extends EventEmitter {
   };
   private closePending = false; // ws stays CLOSING until close fires
 
-  constructor(address: string | URL | { server: TearServerWebSocket }, protocols?: string | string[], options?: { headers?: Record<string, string> }) {
+  constructor(address: string | URL | { server: TearServerWebSocket }, protocols?: string | string[] | WsClientOptions, options?: WsClientOptions) {
     super();
     if (typeof address === "object" && address !== null && "server" in address) {
       this.inner = address.server;
       return;
     }
     const WS = globalThis.WebSocket as unknown as new (url: string, protocols?: string | string[] | object) => TearClientWebSocket;
-    const client = new WS(String(address), options?.headers === undefined ? protocols : { protocols, headers: options.headers });
+    // As ws reads its arguments: the options may come second.
+    const second = typeof protocols === "object" && protocols !== null && !Array.isArray(protocols);
+    const asked = second ? undefined : (protocols as string | string[] | undefined);
+    const headers = new Headers();
+    for (const [k, v] of Object.entries((second ? (protocols as WsClientOptions) : options)?.headers ?? {})) for (const one of [v].flat()) headers.append(k, String(one));
+    // Its protocols argument wins over the header.
+    if (asked !== undefined && asked.length > 0) headers.delete("sec-websocket-protocol");
+    const client = new WS(String(address), { protocols: asked, headers });
     this.inner = client;
     client.binaryType = "nodebuffer";
     this.closePending = true;

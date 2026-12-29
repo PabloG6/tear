@@ -944,7 +944,7 @@ function payloadToJson(m: MessagePayload): Record<string, unknown> {
       break;
     case "ws-open":
       Object.assign(out, { url: m.url, protocols: [...m.protocols] });
-      if (m.headers !== undefined && Object.keys(m.headers).length > 0) out["headers"] = m.headers;
+      if (m.headers !== undefined && Object.keys(m.headers).length > 0) out["headers"] = checkHeaders(m.headers);
       if (m.cf !== undefined) {
         if (m.cf !== true) throw new ProtocolError("field 'cf' must be true when present");
         out["cf"] = true;

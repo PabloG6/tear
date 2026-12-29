@@ -440,6 +440,42 @@ describe("the client WebSocket", () => {
     expect(ok(await h.act({ kind: "plain" })).out[0]).not.toHaveProperty("headers");
   });
 
+  test("a sec-websocket-protocol header asks for subprotocols, as each engine's client and ws send them", async () => {
+    for (const engine of ["node", "bun"] as const) {
+      const h = track(
+        drive(
+          js<null, { ws: boolean; second?: boolean; protocols?: string[]; headers: Record<string, string | number | string[]> }>({
+            runtime: builtins(),
+            engine,
+            start: () => null,
+            act: (_app, a) => {
+              if (a.second) new WsSocket("ws://server.tear.test/x", { headers: a.headers });
+              else if (a.ws) new WsSocket("ws://server.tear.test/x", a.protocols, { headers: a.headers });
+              else new (WebSocket as unknown as new (url: string, init: object) => WebSocket)("ws://server.tear.test/x", { headers: a.headers, protocols: a.protocols });
+              return "ok";
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      const opened = async (ws: boolean, headers: Record<string, string | string[]>, protocols?: string[]) => {
+        const { protocols: asked, headers: own } = ok(await h.act({ ws, headers, protocols })).out[0] as Extract<Message, { kind: "ws-open" }>;
+        return { asked, own };
+      };
+      const list = { "Sec-WebSocket-Protocol": "chat, superchat" };
+      for (const ws of [false, true]) expect(await opened(ws, list)).toEqual({ asked: ["chat", "superchat"], own: undefined });
+      // Given both ways: Bun sends the header's, Node the header's and then the argument's, ws the argument's.
+      expect((await opened(false, list, ["v1"])).asked).toEqual(engine === "bun" ? ["chat", "superchat"] : ["chat", "superchat", "v1"]);
+      expect((await opened(true, list, ["v1"])).asked).toEqual(["v1"]);
+      // ws takes several values for one header.
+      expect((await opened(true, { "x-multi": ["a", "b"] })).own).toEqual({ "x-multi": "a, b" });
+      const second = ok(await h.act({ ws: true, second: true, headers: { "x-multi": ["a", "b"], "x-n": 5 } })).out;
+      expect(second).toMatchObject([{ protocols: [], headers: { "x-multi": "a, b", "x-n": "5" } }]);
+      await h.close();
+    }
+  });
+
   test("terminate() is on Bun's global WebSocket only, and closes it with 1006 after the call returns", async () => {
     for (const engine of ["node", "bun"] as const) {
       for (const state of ["connecting", "open"] as const) {
@@ -495,7 +531,7 @@ describe("Bun.serve's websocket handlers", () => {
                 const url = new URL(req.url);
                 if (opts.refuse) return new Response("no", { status: 403 });
                 const token = req.headers.get("authorization");
-                if (token !== null) log.push(["token", token, req.headers.get("upgrade")]);
+                if (token !== null) log.push(["token", token, req.headers.get("upgrade"), req.headers.get("host")]);
                 if (url.pathname === "/room" && server.upgrade(req, { data: { user: url.searchParams.get("user") ?? "anon" } })) return undefined;
                 return new Response("not a socket", { status: 400 });
               },
@@ -544,8 +580,11 @@ describe("Bun.serve's websocket handlers", () => {
     ok(await h.open());
     const open = ws.open("client/0", "client", "server", "ws://server.tear.test/room?user=ann");
     ok(await h.deliver({ ...open, headers: { authorization: "Bearer t" } } as Message));
+    ok(await h.deliver({ ...open, conn: "client/1", headers: { authorization: "Bearer u", Host: "custom.host", Upgrade: "other" } } as Message));
     expect(ok(await h.act({ kind: "log" })).result).toEqual([
-      ["token", "Bearer t", "websocket"],
+      ["token", "Bearer t", "websocket", "server.tear.test"],
+      ["open", "ann", 1],
+      ["token", "Bearer u", "websocket", "custom.host"],
       ["open", "ann", 1],
     ]);
   });
