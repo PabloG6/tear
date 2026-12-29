@@ -11,11 +11,11 @@
  * synchronous: they finish before anything else can run.
  */
 import type { SQLQueryBindings } from "bun:sqlite";
-import { tearStorage } from "@tear/host/builtins";
+import { packageStorage } from "@tear/host/builtins";
 import type { DoStore, ListOptions } from "./storage.ts";
 import type { WebSocketRequestResponsePair } from "./websocket.ts";
 
-const activeTxn = tearStorage<GatedStorage>("cloudflare.transaction");
+const activeTxn = packageStorage<GatedStorage>("@anomaly/tear-cloudflare", "transaction");
 
 const MAX_BATCH_KEYS = 128;
 

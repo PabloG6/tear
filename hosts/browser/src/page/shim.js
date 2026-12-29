@@ -20,7 +20,47 @@
   if (isDetWorker) W.__tearIsDetWorker = true;
   const define = (o, k, v) => Object.defineProperty(o, k, { value: v, configurable: true, writable: true, enumerable: false });
   const getter = (o, k, g) => Object.defineProperty(o, k, { get: g, configurable: true, enumerable: true });
-  const RealDate = W.Date, OrigDateNow = RealDate.now.bind(RealDate), RealURL = W.URL, RealBlob = W.Blob, RealFile = W.File;
+  const RealDate = W.Date, OrigDateNow = RealDate.now.bind(RealDate), RealURL = W.URL, RealURLSearchParams = W.URLSearchParams, RealBlob = W.Blob, RealFile = W.File;
+  const wellFormed = Function.prototype.call.bind(String.prototype.toWellFormed);
+  const rawUspToString = Function.prototype.call.bind(RealURLSearchParams.prototype.toString);
+  const rawReExec = Function.prototype.call.bind(RegExp.prototype.exec);
+  const rawStrSplit = Function.prototype.call.bind(String.prototype.split);
+  const rawStrTrim = Function.prototype.call.bind(String.prototype.trim);
+  const rawStrLower = Function.prototype.call.bind(String.prototype.toLowerCase);
+  const rawStrIncludes = Function.prototype.call.bind(String.prototype.includes);
+  const rawStrEndsWith = Function.prototype.call.bind(String.prototype.endsWith);
+  const rawStrSlice = Function.prototype.call.bind(String.prototype.slice);
+  const rawStrCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
+  const RealTextDecoder = W.TextDecoder, RealUint8Array = W.Uint8Array;
+  const rawDecode = Function.prototype.call.bind(RealTextDecoder.prototype.decode);
+  const rawEtAdd = EventTarget.prototype.addEventListener, rawEtRem = EventTarget.prototype.removeEventListener;
+  const reTest = (re, s) => rawReExec(re, s) !== null;
+  const reMatchAll = (re, s) => {
+    const out = []; re.lastIndex = 0;
+    for (let m; (m = rawReExec(re, s)) !== null;) {
+      out.push(m);
+      if (m[0].length === 0) { if (re.lastIndex >= s.length) break; re.lastIndex++; }
+    }
+    re.lastIndex = 0;
+    return out;
+  };
+  const reReplace = (re, s, fn) => {
+    let out = "", last = 0; re.lastIndex = 0;
+    for (let m; (m = rawReExec(re, s)) !== null;) {
+      out += rawStrSlice(s, last, m.index) + fn(m);
+      last = m.index + m[0].length;
+      if (m[0].length === 0) { if (re.lastIndex >= s.length) break; re.lastIndex++; }
+    }
+    re.lastIndex = 0;
+    return out + rawStrSlice(s, last);
+  };
+  const trimHT = (s) => {
+    let a = 0, b = s.length;
+    while (a < b && (rawStrCharCodeAt(s, a) === 32 || rawStrCharCodeAt(s, a) === 9)) a++;
+    while (b > a && (rawStrCharCodeAt(s, b - 1) === 32 || rawStrCharCodeAt(s, b - 1) === 9)) b--;
+    return rawStrSlice(s, a, b);
+  };
+  const uspText = (body) => { try { return wellFormed(rawUspToString(body)); } catch { return wellFormed(String(body.toString())); } };
   const RealHeaders = W.Headers, RealRequest = W.Request, RealResponse = W.Response, RealXHR = W.XMLHttpRequest;
   const RealReadableStream = W.ReadableStream, rawFetch = W.fetch.bind(W), rawSetTimeout = W.setTimeout.bind(W), enc = new TextEncoder(), dec = new TextDecoder();
   const objTag = (v) => Object.prototype.toString.call(v);
@@ -30,7 +70,7 @@
   const isCrossURLSearchParams = (v) => (typeof URLSearchParams === "function" && v instanceof URLSearchParams) || (v != null && typeof v === "object" && objTag(v) === "[object URLSearchParams]");
   const isCrossBlob = (v) => v instanceof RealBlob || (v != null && typeof v === "object" && (objTag(v) === "[object Blob]" || objTag(v) === "[object File]"));
   const isCrossArrayBuffer = (v) => v instanceof ArrayBuffer || (v != null && typeof v === "object" && objTag(v) === "[object ArrayBuffer]");
-  const isCrossDocument = (v) => v != null && typeof v === "object" && /^\[object (HTML|XML)?Document\]$/.test(objTag(v));
+  const isCrossDocument = (v) => v != null && typeof v === "object" && reTest(/^\[object (HTML|XML)?Document\]$/, objTag(v));
   const isCrossReadableStream = (v) => v instanceof RealReadableStream || (v != null && typeof v === "object" && objTag(v) === "[object ReadableStream]");
   const origSchedulerPostTask = W.scheduler && typeof W.scheduler.postTask === "function" ? W.scheduler.postTask.bind(W.scheduler) : null;
   const origStructuredClone = typeof W.structuredClone === "function" ? W.structuredClone.bind(W) : null;
@@ -1473,24 +1513,38 @@
   let macRafSeq = 1, timerSeq = 1, hasObservers = false;
   const ownTimerOrder = { nextSeq: 1, heldRealms: new Set() };
   const timerRoots = topRoot === topWin ? [topWin] : [topRoot, topWin];
+  // Opaque-origin frames have no Navigation API, but `beforeunload` fires at the same point.
+  // It only ends batching: nothing tells when a mailto: link or stop() ends the navigation,
+  // so timers held until then could be stuck. Chromium skips it without a body, and
+  // document.open() removes the listener, so batch only while the parsed body is in place.
+  let parsedBody;
+  if (W.origin === "null") {
+    W.addEventListener("DOMContentLoaded", () => { if (parsedBody === undefined) parsedBody = W.document.body; });
+    W.addEventListener("beforeunload", (event) => { if (event.isTrusted) parsedBody = null; });
+  }
   const timerRealm = {
-    heldTimers, release: releaseHeld, live: timerRealmIsLive, navigating: timerNavigationPending,
-    canBatch: () => isDetWorker || timerNavigation?.currentEntry != null,
+    heldTimers, release: releaseHeld, live: timerRealmIsLive, navigating: timerNavigationPending, url: () => W.location.href,
+    canBatch: () => isDetWorker || timerNavigation?.currentEntry != null ||
+      (parsedBody != null && W.document.body === parsedBody),
   };
   let heldOrder = null;
   const timerNavigation = W.navigation;
-  let departingNavigation = null;
+  let departingNavigation = null, departures = 0;
+  // Other schemes, such as mailto:, normally leave the document in place, and no event says so.
+  const replacesDocument = /^(https?|blob|data|about|file):/;
   timerNavigation?.addEventListener("navigate", (event) => {
-    if (event.isTrusted && !event.destination.sameDocument && event.downloadRequest === null) departingNavigation = event;
+    if (event.isTrusted && !event.destination.sameDocument && event.downloadRequest === null &&
+        replacesDocument.test(event.destination.url)) { departingNavigation = event; departures += 1; }
   });
   const endTimerNavigation = (event) => { if (event.isTrusted) departingNavigation = null; };
   timerNavigation?.addEventListener("navigateerror", endTimerNavigation);
   timerNavigation?.addEventListener("navigatesuccess", endTimerNavigation);
+  // The id of the navigation that may replace this document, or false.
   function timerNavigationPending() {
     if (departingNavigation !== null && !departingNavigation.defaultPrevented &&
-        !departingNavigation.signal.aborted && timerNavigation.transition === null) return true;
+        !departingNavigation.signal.aborted && timerNavigation.transition === null) return `${DOC}/${departures}`;
     // Same-origin frames and worker iframes leave with their ancestors.
-    try { return W.parent !== W && W.parent.__tear?.timerNavigationPending() === true; } catch { return false; }
+    try { return W.parent !== W && (W.parent.__tear?.timerNavigationPending() ?? false); } catch { return false; }
   }
   function cancelTimerNavigation(url) {
     // Chromium can abort a request (for example on HTTP 204) without sending
@@ -1635,10 +1689,11 @@
   function flushHeld(targetMs) {
     allowedMs = targetMs; inAct = false;
     const timer = readyHeldTimer(targetMs);
-    if (timer === null) return false;
+    if (timer === null) return moreHeld(targetMs);
     const { realm, due } = timer;
-    // The Navigation API can be disabled, such as in an opaque-origin frame.
-    if (realm.canBatch()) {
+    // Without a way to see the document leave, release one timer per evaluation.
+    const canBatch = realm.canBatch();
+    if (canBatch) {
       const other = oldestHeldTimer(realm);
       let count = 0;
       for (const held of realm.heldTimers.values()) {
@@ -1647,7 +1702,17 @@
       if (count > 1) return flushHeldBatch(realm, due, count, targetMs);
     }
     realm.release(timer, targetMs);
-    return readyHeldTimer(targetMs) !== null;
+    // The callback runs in a microtask. An empty batch answers after it, so a navigation it starts counts.
+    return canBatch ? flushHeldBatch(realm, due, 0, targetMs) : moreHeld(targetMs);
+  }
+
+  // Whether a due timer is still held. A pending navigation is reported even when no timer is due,
+  // because its outcome decides how the next ones run. `holding` is the document of the due timer.
+  function moreHeld(targetMs) {
+    const timer = oldestHeldTimer();
+    const due = timer !== null && timer.due <= targetMs;
+    const navigation = due ? timer.realm.navigating() : timerNavigationPending();
+    return navigation ? { navigation, holding: due ? timer.realm.url() : null } : due;
   }
 
   function readyHeldTimer(targetMs) {
@@ -1670,15 +1735,15 @@
         addReaderListener.call(reader, "loadend", (event) => {
           // The previous timer's microtasks can cancel the next timer or navigate.
           const timer = readyHeldTimer(targetMs);
-          if (timer?.realm === realm && timer.due === due) {
+          if (timer?.realm === realm && timer.due === due && realm.canBatch()) {
             realm.release(timer, targetMs);
           } else {
             stopTimerBatch.call(event);
-            resolve(timer !== null);
+            resolve(moreHeld(targetMs));
           }
         });
       }
-      addReaderListener.call(reader, "loadend", () => resolve(readyHeldTimer(targetMs) !== null));
+      addReaderListener.call(reader, "loadend", () => resolve(moreHeld(targetMs)));
       readTimerBatch.call(reader, emptyTimerBlob);
     });
   }
@@ -1920,6 +1985,7 @@
     return res;
   }
 
+  // Text goes out as Unicode, as in Chromium: half a surrogate pair becomes U+FFFD.
   async function encodeBody(body, headers) {
     if (body == null) return { body: null, headers };
     if (isCrossFormData(body)) {
@@ -1927,8 +1993,8 @@
       if (!h.has("content-type")) h.set("content-type", f.ct);
       return { body: { bytes: b64Of(new Uint8Array(await f.blob.arrayBuffer())) }, headers: h };
     }
-    if (typeof body === "string") return { body: { text: body }, headers };
-    if (isCrossURLSearchParams(body)) return { body: { text: body.toString() }, headers };
+    if (typeof body === "string") return { body: { text: wellFormed(body) }, headers };
+    if (isCrossURLSearchParams(body)) return { body: { text: uspText(body) }, headers };
     if (isCrossBlob(body)) return { body: { bytes: b64Of(new Uint8Array(await body.arrayBuffer())) }, headers };
     if (isCrossArrayBuffer(body)) return { body: { bytes: b64Of(new Uint8Array(body)) }, headers };
     if (ArrayBuffer.isView(body)) return { body: { bytes: b64Of(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)) }, headers };
@@ -1937,7 +2003,7 @@
       for (;;) { const { done, value } = await r.read(); if (done) break; chunks.push(ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value)); }
       return { body: { bytes: b64Of(new Uint8Array(await new RealBlob(chunks).arrayBuffer())) }, headers };
     }
-    return { body: { text: String(body) }, headers };
+    return { body: { text: wellFormed(String(body)) }, headers };
   }
 
   W.fetch = function fetch(input, init) {
@@ -2013,36 +2079,55 @@
   };
 
   // What XMLHttpRequest reads out of a content type; Chromium takes text/xml when there is none.
-  const mimeOf = (s, none = "text/xml") => {
-    const [type, ...params] = String(s || "").split(";"), essence = type.trim().toLowerCase();
-    const charset = params.map((p) => /^\s*charset\s*=\s*"?([^"\s]+)/i.exec(p)).find((m) => m !== null);
-    return { essence: /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/.test(essence) ? essence : none, charset: charset ? charset[1] : "" };
+  const MIME_ESSENCE = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/;
+  const MIME_PARAM_CHARSET = /^\s*charset\s*=\s*"?([^"\s]+)/i;
+  const mimeOf = (s) => {
+    const parts = rawStrSplit(String(s || ""), ";");
+    const essence = rawStrLower(rawStrTrim(parts[0] || ""));
+    let charset = "";
+    for (let i = 1; i < parts.length; i++) {
+      const m = rawReExec(MIME_PARAM_CHARSET, parts[i]);
+      if (m !== null) { charset = m[1]; break; }
+    }
+    return { essence: reTest(MIME_ESSENCE, essence) ? essence : "text/xml", charset };
+  };
+  // A type overrideMimeType() takes: every parameter needs a value, and only spaces and tabs can stand around it.
+  const MEDIA_TYPE = /^[ \t]*[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+[ \t]*(;[ \t]*[\w!#$%&'*+.^`{|}~\x7f-]+[ \t]*=[ \t]*([\w!#$%&'*+.^`{|}~\x7f-]+|"(\\[^]|[^"\\])*")[ \t]*)*$/;
+  // Chromium's FindCharsetInMediaType stops immediately when "charset" sits at raw index 0.
+  const CHARSET_AT_ZERO = /^charset/i;
+  // A charset in a type the page gives, as Chromium looks for one: also inside quotes, and no further than an empty one.
+  const CHARSET = /([\0- ;]charset[\0- ]*=[\0- "']*)([^\0- "';]*)/gi;
+  const withUTF8 = (type) => {
+    if (reTest(CHARSET_AT_ZERO, type)) return type;
+    let more = true;
+    return reReplace(CHARSET, type, (m) => (more &&= m[2] !== "") ? m[1] + "UTF-8" : m[0]);
   };
   // A byte order mark overrides the declared charset, as in Chromium.
   const decoderOf = (charset, bytes) => {
     const mark = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? "utf-8"
       : bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
       : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : charset;
-    try { return new TextDecoder(mark); } catch { return new TextDecoder(); }
+    try { return new RealTextDecoder(mark); } catch { return new RealTextDecoder(); }
   };
   /** The content type and size of a request body, as `[type, bytes]`; a type is only sent if the page set none. */
   const bodyInfo = (body) => {
-    if (isCrossURLSearchParams(body)) return ["application/x-www-form-urlencoded;charset=UTF-8", enc.encode(body.toString()).length];
+    if (isCrossURLSearchParams(body)) return ["application/x-www-form-urlencoded;charset=UTF-8", enc.encode(uspText(body)).length];
     if (isCrossBlob(body)) return [body.type, body.size];
     if (isCrossArrayBuffer(body) || ArrayBuffer.isView(body)) return ["", body.byteLength];
     if (isCrossReadableStream(body)) return ["", 0];
     return ["text/plain;charset=UTF-8", enc.encode(String(body)).length];
   };
-  /** The text and content type XMLHttpRequest sends for a document. */
+  /** The text and content type XMLHttpRequest sends for a document. Chromium gives a bare `new Document()` no type. */
   const documentBody = (doc) => {
     const xml = new XMLSerializer();
-    if (doc.contentType !== "text/html") return [xml.serializeToString(doc), "application/xml;charset=UTF-8"];
+    if (doc.contentType !== "text/html") return [xml.serializeToString(doc), objTag(doc) === "[object Document]" ? "" : "application/xml;charset=UTF-8"];
     return [[...doc.childNodes].map((n) => n.outerHTML || xml.serializeToString(n)).join(""), "text/html;charset=UTF-8"];
   };
   const progressEvent = (type, loaded, total, known = total > 0) => {
     const lengthComputable = known && loaded <= total;
     return new ProgressEvent(type, { lengthComputable, loaded, total: lengthComputable ? total : 0 });
   };
+  const XHR_UPLOAD_EVENTS = ["loadstart", "progress", "abort", "error", "load", "timeout", "loadend"];
   const XHR_TYPES = new Set(["", "arraybuffer", "blob", "document", "json", "text"]);
   const XHR_STATES = { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 };
 
@@ -2051,7 +2136,55 @@
     constructor() {
       super(); this.readyState = 0; this.timeout = 0; this._cred = false; this.upload = new EventTarget();
       this.onreadystatechange = null;
-      for (const t of ["loadstart", "progress", "abort", "error", "load", "timeout", "loadend"]) { this["on" + t] = null; this.upload["on" + t] = null; }
+      for (const t of XHR_UPLOAD_EVENTS) { this["on" + t] = null; this.upload["on" + t] = null; }
+      // Track active upload listeners (including { once } and { signal }) so reused XHRs match Chromium's carryover.
+      const upMap = new Map();
+      const dropUp = (k, fn) => {
+        const map = upMap.get(k);
+        if (!map) return;
+        const clean = map.get(fn);
+        if (clean) { map.delete(fn); if (map.size === 0) upMap.delete(k); clean(); }
+      };
+      this.upload.addEventListener = (t, fn, opts) => {
+        if (fn == null || (typeof fn !== "function" && typeof fn !== "object")) return rawEtAdd.call(this.upload, t, fn, opts);
+        const obj = opts != null && typeof opts === "object";
+        const sig = obj ? opts.signal : null;
+        if (sig && sig.aborted) return rawEtAdd.call(this.upload, t, fn, opts);
+        const cap = typeof opts === "boolean" ? opts : Boolean(obj && opts.capture);
+        const k = String(t) + "\0" + (cap ? "1" : "0");
+        let map = upMap.get(k);
+        const fresh = !map || !map.has(fn);
+        const once = Boolean(obj && opts.once);
+        const onFire = fresh && once ? () => dropUp(k, fn) : null;
+        const onAbort = fresh && sig ? () => dropUp(k, fn) : null;
+        if (onFire) rawEtAdd.call(this.upload, t, onFire, { capture: cap, once: true });
+        try {
+          const res = rawEtAdd.call(this.upload, t, fn, opts);
+          if (fresh) {
+            if (!map) upMap.set(k, map = new Map());
+            map.set(fn, () => {
+              if (onFire) rawEtRem.call(this.upload, t, onFire, cap);
+              if (onAbort) rawEtRem.call(sig, "abort", onAbort);
+            });
+            if (onAbort) rawEtAdd.call(sig, "abort", onAbort, { once: true });
+          }
+          return res;
+        } catch (e) {
+          if (onFire) rawEtRem.call(this.upload, t, onFire, cap);
+          throw e;
+        }
+      };
+      this.upload.removeEventListener = (t, fn, opts) => {
+        const cap = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+        dropUp(String(t) + "\0" + (cap ? "1" : "0"), fn);
+        return rawEtRem.call(this.upload, t, fn, opts);
+      };
+      this._upWatched = () => {
+        if (upMap.size > 0) return true;
+        for (const t of XHR_UPLOAD_EVENTS) if (typeof this.upload["on" + t] === "function") return true;
+        return false;
+      };
+      this._up = [0, 0];
       this._h = new RealHeaders(); this._type = ""; this._override = null;
       this._req = null; // The request in flight: { conn, to, tm, local, up }; `up` has the numbers for an event that ends the upload early.
       this._clear();
@@ -2073,8 +2206,8 @@
     _mime() {
       const own = mimeOf(this._rh.get("content-type"));
       if (this._override === null) return own;
-      const o = mimeOf(this._override, "application/octet-stream");
-      return { essence: o.essence, charset: o.charset || own.charset };
+      const found = reTest(CHARSET_AT_ZERO, this._override) ? null : reMatchAll(CHARSET, this._override)[0];
+      return { essence: mimeOf(this._override).essence, charset: (found && found[2]) || own.charset };
     }
 
     get responseType() { return this._type; }
@@ -2089,7 +2222,8 @@
     }
     overrideMimeType(mime) {
       if (this.readyState >= 3) throw new DOMException("MimeType cannot be overridden when the state is LOADING or DONE.", "InvalidStateError");
-      this._override = String(mime);
+      const type = String(mime);
+      this._override = reTest(MEDIA_TYPE, type) ? type : "application/octet-stream";
     }
     get responseText() {
       if (this._type !== "" && this._type !== "text") throw new DOMException("The value is only accessible if the object's 'responseType' is '' or 'text' (was '" + this._type + "').", "InvalidStateError");
@@ -2117,7 +2251,7 @@
       if (this._memo === null) {
         const { essence, charset } = this._mime(), html = essence === "text/html";
         // Without a type, `responseXML` is for XML only.
-        if (html ? this._type === "" : !/^(text|application)\/xml$|\+xml$/.test(essence)) return null;
+        if (html ? this._type === "" : !reTest(/^(text|application)\/xml$|\+xml$/, essence)) return null;
         const bytes = this._bytes();
         const text = decoderOf(charset, bytes).decode(bytes);
         const as = html || ["text/xml", "application/xhtml+xml", "image/svg+xml"].includes(essence) ? essence : "application/xml";
@@ -2128,9 +2262,12 @@
     }
 
     open(method, url) {
+      const m = String(method);
+      if (reTest(/[^\0-\xff]/, m)) throw new TypeError("Failed to execute 'open' on 'XMLHttpRequest': String contains non ISO-8859-1 code point.");
+      if (!reTest(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/, m)) throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': '" + m + "' is not a valid HTTP method.", "SyntaxError");
       const u = new RealURL(String(url), W.location.href); u.hash = "";
       this._drop("aborted"); this._clear();
-      this._m = String(method).toUpperCase(); this._u = u.href; this._h = new RealHeaders();
+      this._m = m.toUpperCase(); this._u = u.href; this._h = new RealHeaders();
       if (this.readyState !== 1) this._state(1);
     }
     setRequestHeader(k, v) {
@@ -2139,7 +2276,7 @@
     }
     getResponseHeader(k) {
       const name = String(k);
-      if (/[^\0-\xff]/.test(name)) throw new TypeError("Failed to execute 'getResponseHeader' on 'XMLHttpRequest': String contains non ISO-8859-1 code point.");
+      if (reTest(/[^\0-\xff]/, name)) throw new TypeError("Failed to execute 'getResponseHeader' on 'XMLHttpRequest': String contains non ISO-8859-1 code point.");
       try { return this._rh.get(name); } catch { return null; } // Not a header name.
     }
     getAllResponseHeaders() { return [...this._rh].map(([k, v]) => k + ": " + v + "\r\n").join(""); }
@@ -2150,22 +2287,31 @@
 
     send(body) {
       if (this.readyState !== 1 || this._req !== null) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", "InvalidStateError");
-      const route = routeOf(this._u), req = this._req = { conn: null, to: route === null ? null : route.name, tm: null, local: null, up: null };
+      // Aborted in its own `loadstart`, a request uses the upload state carried from initialization or the prior request.
+      const route = routeOf(this._u), req = this._req = { conn: null, to: route === null ? null : route.name, tm: null, local: null, up: this._up };
       this._progress("loadstart");
       if (this._req !== req) return;
+      req.up = null;
       if (route === null) {
         if (isLocal(this._u)) { this._sendLocal(req, body); return; }
         escape("XMLHttpRequest", this._u); this._fail("error", null); return;
       }
       if (this._m === "GET" || this._m === "HEAD") body = null;
-      let size = 0;
-      if (body != null) {
+      let size = 0, watchedUp = false;
+      if (body == null) {
+        this._up = null;
+      } else {
         let type;
         if (isCrossDocument(body)) { [body, type] = documentBody(body); size = enc.encode(body).length; }
         else if (isCrossFormData(body)) { const f = cryptoApi.encodeFD(body); body = f.blob; type = f.ct; size = body.size; }
         else [type, size] = bodyInfo(body);
-        if (type && !this._h.has("content-type")) this._h.set("content-type", type);
-        req.up = [0, 0]; fire(this.upload, progressEvent("loadstart", 0, size, true));
+        // Text goes out as UTF-8, and Chromium says so in the page's own type too. A Blob's type is never in capitals.
+        const own = this._h.get("content-type");
+        if (own !== null) type = rawStrEndsWith(type, "UTF-8") ? withUTF8(own) : own;
+        if (type) this._h.set("content-type", type);
+        watchedUp = this._upWatched();
+        if (!watchedUp) this._up = null;
+        req.up = this._up ?? [0, 0]; fire(this.upload, progressEvent("loadstart", 0, size, true));
         if (this._req !== req) return;
       }
       if (this.timeout > 0) req.tm = W.setTimeout(() => { req.tm = null; if (this._req === req) this._fail("timeout", "timeout"); }, this.timeout);
@@ -2188,6 +2334,7 @@
         });
         // The whole body has left with the request.
         if (size === 0) return; // Chromium reports no progress on an empty body, nor its load.
+        if (watchedUp) this._up = [size, size];
         req.up = [size, size]; fire(this.upload, progressEvent("progress", size, size));
         if (this._req !== req) return;
         req.up = null;
@@ -2210,7 +2357,7 @@
     _receive(req, status, statusText, rh, bytes, whole) {
       rh.delete("set-cookie"); rh.delete("set-cookie2");
       this.status = status; this.statusText = statusText; this.responseURL = this._u; this._rh = rh;
-      const length = rh.get("content-length"); this._total = length !== null && /^\d+$/.test(length) ? Number(length) : this._u.startsWith("data:") ? bytes.length : 0;
+      const length = rh.get("content-length"); this._total = length !== null && reTest(/^\d+$/, length) ? Number(length) : this._u.startsWith("data:") ? bytes.length : 0;
       this._state(2);
       this._data(req, bytes);
       if (whole) this._end(req);
@@ -2251,21 +2398,36 @@
   for (const [k, v] of Object.entries(XHR_STATES)) { define(TearXHR, k, v); define(TearXHR.prototype, k, v); }
   W.XMLHttpRequest = TearXHR;
 
+  const ES_COMMA = /(?:"(?:\\.?|[^"\\])*(?:"|$)|[^,"])+/g;
+  const ES_OWN = /^[^ \t;(]*/;
+  const ES_PARAM = /;[ \t]*([^;=]*)(?:=[ \t]*(?:"((?:\\.?|[^"\\])*)(?:"[^;]*|$)|([^;]*)))?/g;
+  const ES_UNESCAPE = /\\(.)/g;
+  const utf8Fatal = new RealTextDecoder("utf-8", { fatal: true });
+
   /** Whether Chromium takes a Content-Type for an event stream: the last type counts, with no charset or utf-8. */
   function isEventStream(header) {
     let type = "", charset = "";
-    // Cut at commas, then at semicolons, but not inside quotes.
-    for (const value of header.match(/(?:"(?:\\.|[^"\\])*(?:"|$)|[^,"])+/g) || []) {
-      const own = value.trim().split(/[ \t;(]/, 1)[0].toLowerCase(); let found;
-      if (!own.includes("/") || own === "*/*") continue;
-      for (const [, name, quoted, plain] of value.matchAll(/;[ \t]*([^;=]*)(?:=[ \t]*(?:"((?:\\.|[^"\\])*)(?:"[^;]*|$)|([^;]*)))?/g)) {
+    // Cut at commas, then at semicolons, but not inside quotes. A quote left open can end in a lone backslash.
+    for (const vm of reMatchAll(ES_COMMA, header)) {
+      const value = trimHT(vm[0]);
+      const own = rawStrLower(rawReExec(ES_OWN, value)[0]); let found;
+      if (!rawStrIncludes(own, "/") || value === "*/*") continue;
+      for (const pm of reMatchAll(ES_PARAM, value)) {
+        const name = pm[1], quoted = pm[2], plain = pm[3];
         // The first charset counts. One with nothing after the `=` is no charset, but `""` is.
-        if (name.toLowerCase() === "charset" && found === undefined) found = quoted === undefined ? (plain || "").trim() || undefined : quoted.replace(/\\(.)/g, "$1").trim();
+        if (rawStrLower(name) === "charset" && found === undefined) {
+          found = quoted === undefined ? trimHT(plain || "") || undefined : trimHT(reReplace(ES_UNESCAPE, quoted, (m) => m[1]));
+        }
       }
       // The same type again keeps the charset it had.
       charset = found === undefined && own === type ? charset : found || ""; type = own;
     }
-    return type === "text/event-stream" && (charset === "" || charset.toLowerCase() === "utf-8");
+    if (type !== "text/event-stream") return false;
+    // Chromium takes a charset whose bytes aren't UTF-8, such as a lone \xa0, for none at all.
+    const rawBytes = new RealUint8Array(charset.length);
+    for (let i = 0; i < charset.length; i++) rawBytes[i] = rawStrCharCodeAt(charset, i) & 0xff;
+    try { rawDecode(utf8Fatal, rawBytes); } catch { return true; }
+    return charset === "" || rawStrLower(charset) === "utf-8";
   }
 
   class TearEventSource extends EventTarget {
@@ -2304,19 +2466,21 @@
     }
     _feed(s) {
       if (s === "") return;
-      if (this._cr && s[0] === "\n") s = s.slice(1); // The rest of a CRLF cut between two chunks.
-      this._cr = s.endsWith("\r");
-      this._buf += s.replace(/\r\n?/g, "\n");
+      if (this._cr && s[0] === "\n") s = rawStrSlice(s, 1); // The rest of a CRLF cut between two chunks.
+      this._cr = rawStrEndsWith(s, "\r");
+      this._buf += reReplace(/\r\n?/g, s, () => "\n");
       for (let i; this.readyState === 1 && (i = this._buf.indexOf("\n")) >= 0; ) {
-        const line = this._buf.slice(0, i); this._buf = this._buf.slice(i + 1);
+        const line = rawStrSlice(this._buf, 0, i); this._buf = rawStrSlice(this._buf, i + 1);
         if (line === "") this._dispatch(); else this._field(line);
       }
     }
     _field(line) {
-      const c = line.indexOf(":"), f = c < 0 ? line : line.slice(0, c), v = c < 0 ? "" : line.slice(c + 1).replace(/^ /, "");
+      const c = line.indexOf(":"), f = c < 0 ? line : rawStrSlice(line, 0, c);
+      let v = c < 0 ? "" : rawStrSlice(line, c + 1);
+      if (v[0] === " ") v = rawStrSlice(v, 1);
       if (f === "data") this._data.push(v); else if (f === "event") this._type = v;
-      else if (f === "id" && !v.includes("\0")) this._nextId = v;
-      else if (f === "retry" && /^\d+$/.test(v)) this._retry = Number(v);
+      else if (f === "id" && !rawStrIncludes(v, "\0")) this._nextId = v;
+      else if (f === "retry" && reTest(/^\d+$/, v)) this._retry = Number(v);
     }
     _dispatch() {
       const data = this._data, type = this._type || "message";
@@ -2340,15 +2504,16 @@
 
   class TearWebSocket extends EventTarget {
     constructor(url, protocols) {
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'WebSocket': 1 argument required, but only 0 present.");
       super();
       let u;
-      try { u = new RealURL(String(url), W.location.href); } catch { throw new DOMException("Failed to construct 'WebSocket': The URL '" + url + "' is invalid.", "SyntaxError"); }
+      try { u = new RealURL(String(url), W.location.href); } catch { throw new DOMException("Failed to construct 'WebSocket': The URL '" + wellFormed(String(url)) + "' is invalid.", "SyntaxError"); }
       if (u.protocol === "http:") u.protocol = "ws:"; else if (u.protocol === "https:") u.protocol = "wss:";
       if (u.protocol !== "ws:" && u.protocol !== "wss:") throw new DOMException("Invalid WebSocket scheme", "SyntaxError");
       if (u.href.includes("#")) throw new DOMException("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash.slice(1) + "'). Fragment identifiers are not allowed in WebSocket URLs.", "SyntaxError");
       const list = protocols === undefined ? [] : protocols !== null && (typeof protocols === "object" || typeof protocols === "function") && protocols[Symbol.iterator] != null ? Array.from(protocols, String) : [String(protocols)];
       for (const p of list) {
-        if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p)) throw new DOMException("Failed to construct 'WebSocket': The subprotocol '" + p + "' is invalid.", "SyntaxError");
+        if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p)) throw new DOMException("Failed to construct 'WebSocket': The subprotocol '" + wellFormed(p) + "' is invalid.", "SyntaxError");
       }
       if (new Set(list).size < list.length) throw new DOMException("Failed to construct 'WebSocket': A subprotocol is duplicated.", "SyntaxError");
       this.url = u.href; this.readyState = 0; this.protocol = ""; this.extensions = ""; this.bufferedAmount = 0; this._binary = "blob";
@@ -2366,6 +2531,7 @@
     set binaryType(v) { v = String(v); if (v === "blob" || v === "arraybuffer") this._binary = v; }
     _pump() { while (this._q.length && this._q[0].p !== null) out(this._conn, this._to, this._q.shift().p); }
     send(data) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.");
       if (this.readyState === 0) throw new DOMException("WebSocket is still CONNECTING", "InvalidStateError");
       if (this.readyState !== 1) {
         // Never sent, and never leaves the buffer.
@@ -2377,7 +2543,7 @@
         track(data.arrayBuffer()).then((b) => { it.p = { kind: "ws-message", body: { bytes: b64Of(new Uint8Array(b)) } }; this._pump(); });
         return;
       }
-      const body = isCrossArrayBuffer(data) ? { bytes: b64Of(new Uint8Array(data)) } : ArrayBuffer.isView(data) ? { bytes: b64Of(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) } : { text: String(data) };
+      const body = isCrossArrayBuffer(data) ? { bytes: b64Of(new Uint8Array(data)) } : ArrayBuffer.isView(data) ? { bytes: b64Of(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) } : { text: wellFormed(String(data)) };
       this._q.push({ p: { kind: "ws-message", body } }); this._pump();
     }
     close(code, reason) {
@@ -2387,7 +2553,7 @@
         if (n !== 1000 && !(n >= 3000 && n <= 4999)) throw new DOMException("Invalid close code", "InvalidAccessError");
         code = n;
       }
-      reason = reason === undefined ? "" : String(reason);
+      reason = reason === undefined ? "" : wellFormed(String(reason));
       if (enc.encode(reason).length > 123) throw new DOMException("Close reason too long", "SyntaxError");
       if (this.readyState >= 2) return;
       if (this.readyState === 0) { this.readyState = 2; conns.delete(this._conn); out(this._conn, this._to, { kind: "reset", reason: "aborted" }); queueMicrotask(() => { this.readyState = 3; fire(this, new Event("error")); fire(this, new CloseEvent("close", { code: 1006, reason: "", wasClean: false })); }); return; }

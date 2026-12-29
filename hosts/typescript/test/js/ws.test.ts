@@ -281,7 +281,7 @@ describe("the client WebSocket", () => {
     });
   });
 
-  test("send supports string, ArrayBuffer, and sliced TypedArray; rejects Blob in-band", async () => {
+  test("send supports string, ArrayBuffer, sliced TypedArray and Blob", async () => {
     let socket: WebSocket | null = null;
     const h = track(
       drive(
@@ -299,11 +299,15 @@ describe("the client WebSocket", () => {
               socket!.send(ab);
               const backing = new Uint8Array([9, 4, 5, 6, 9]);
               socket!.send(backing.subarray(1, 4));
+              socket!.send(new Blob([new Uint8Array([7])]));
+            }
+            if (a.kind === "close") socket!.close();
+            // Bun can't read a file at once, and says so whatever the socket's state.
+            if (a.kind === "send-file" || a.kind === "close") {
               try {
-                socket!.send(new Blob([new Uint8Array([7])]));
-                return "no throw";
+                socket!.send(Bun.file(import.meta.path));
               } catch (err) {
-                return `${(err as Error).name}: ${(err as Error).message}`;
+                return String(err);
               }
             }
             return null;
@@ -316,12 +320,17 @@ describe("the client WebSocket", () => {
     ok(await h.act({ kind: "connect" }));
     ok(await h.deliver(ws.accept("client/0", "server", "client")));
     const r = ok(await h.act({ kind: "send-all" }));
-    expect(r.result).toBe("TypeError: tear: Blob frames aren't supported in-band; send a string or bytes");
     expect(json(r.out)).toEqual([
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { text: "text" } },
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([1, 2, 3]).toString("base64") } },
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([4, 5, 6]).toString("base64") } },
+      { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([7]).toString("base64") } },
     ]);
+    for (const [kind, sent] of [["send-file", []], ["close", ["ws-close"]]] as const) {
+      const refused = ok(await h.act({ kind }));
+      expect(refused.result).toBe("Error: send cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first");
+      expect(refused.out.map((m) => m.kind)).toEqual([...sent]);
+    }
   });
 
   test("an undeclared URL fails at once as unhooked-traffic", async () => {
@@ -416,6 +425,121 @@ describe("the client WebSocket", () => {
     }
   });
 
+  test("the handshake carries the client's own headers, from the global and from ws", async () => {
+    const h = track(
+      drive(
+        js<null, { kind: string }>({
+          runtime: builtins(),
+          start: () => null,
+          act: (_app, a) => {
+            const headers = { Authorization: "Bearer t" };
+            if (a.kind === "global") new (WebSocket as unknown as new (url: string, init: object) => WebSocket)("ws://server.tear.test/x", { headers, protocols: ["v1"] });
+            else if (a.kind === "ws") new WsSocket("ws://server.tear.test/x", "v1", { headers });
+            else new WebSocket("ws://server.tear.test/x", "v1");
+            return "ok";
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await h.open());
+    for (const kind of ["global", "ws"]) {
+      expect(ok(await h.act({ kind })).out).toMatchObject([{ kind: "ws-open", protocols: ["v1"], headers: { authorization: "Bearer t" } }]);
+    }
+    expect(ok(await h.act({ kind: "plain" })).out[0]).not.toHaveProperty("headers");
+  });
+
+  test("a sec-websocket-protocol header asks for subprotocols, as each engine's client and ws send them", async () => {
+    for (const engine of ["node", "bun"] as const) {
+      const h = track(
+        drive(
+          js<null, { ws: boolean; second?: boolean; protocols?: string[]; headers: Record<string, string | number | string[]> }>({
+            runtime: builtins(),
+            engine,
+            start: () => null,
+            act: (_app, a) => {
+              if (a.second) new WsSocket("ws://server.tear.test/x", { headers: a.headers });
+              else if (a.ws) new WsSocket("ws://server.tear.test/x", a.protocols, { headers: a.headers });
+              else new (WebSocket as unknown as new (url: string, init: object) => WebSocket)("ws://server.tear.test/x", { headers: a.headers, protocols: a.protocols });
+              return "ok";
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      const opened = async (ws: boolean, headers: Record<string, string | string[]>, protocols?: string[]) => {
+        const { protocols: asked, headers: own } = ok(await h.act({ ws, headers, protocols })).out[0] as Extract<Message, { kind: "ws-open" }>;
+        return { asked, own };
+      };
+      const list = { "Sec-WebSocket-Protocol": "chat, superchat" };
+      for (const ws of [false, true]) expect(await opened(ws, list)).toEqual({ asked: ["chat", "superchat"], own: undefined });
+      // Given both ways: Bun sends the header's, Node the header's and then the argument's, ws the argument's.
+      expect((await opened(false, list, ["v1"])).asked).toEqual(engine === "bun" ? ["chat", "superchat"] : ["chat", "superchat", "v1"]);
+      expect((await opened(true, list, ["v1"])).asked).toEqual(["v1"]);
+      // ws takes several values for one header.
+      expect((await opened(true, { "x-multi": ["a", "b"] })).own).toEqual({ "x-multi": "a, b" });
+      const second = ok(await h.act({ ws: true, second: true, headers: { "x-multi": ["a", "b"], "x-n": 5 } })).out;
+      expect(second).toMatchObject([{ protocols: [], headers: { "x-multi": "a, b", "x-n": "5" } }]);
+      await h.close();
+    }
+  });
+
+  test("the handshake's headers are the ones each engine's client and ws write", async () => {
+    type Init = { headers?: Record<string, unknown>; origin?: string; auth?: string; protocol?: string };
+    const url = "ws://server.tear.test/x";
+    const login = "ws://bob:s%40c@server.tear.test/x";
+    const basic = { authorization: `Basic ${Buffer.from("bob:s@c").toString("base64")}` };
+    for (const engine of ["node", "bun"] as const) {
+      const h = track(
+        drive(
+          js<null, { ws: boolean; url: string; init?: Init | null; undefinedHeader?: boolean }>({
+            runtime: builtins(),
+            engine,
+            start: () => null,
+            act: (_app, a) => {
+              const init = a.undefinedHeader ? { headers: { "x-a": undefined, "x-b": "1" } } : a.init;
+              try {
+                if (a.ws) new WsSocket(a.url, init as object, undefined, engine);
+                else new (WebSocket as unknown as new (url: string, init?: object | null) => object)(a.url, init);
+              } catch (err) {
+                return String(err);
+              }
+              return "ok";
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      const sent = async (ws: boolean, url: string, init?: Init | null) => {
+        const { url: to, protocols, headers = {} } = ok(await h.act({ ws, url, ...(init === undefined ? {} : { init }) })).out[0] as Extract<Message, { kind: "ws-open" }>;
+        expect(to).toBe("ws://server.tear.test/x"); // a login is never in the URL a server sees
+        return { protocols, headers };
+      };
+      // ws writes headers from its options too; the global WebSocket has no such options.
+      expect((await sent(true, url, { origin: "https://app.test", auth: "bob:s@c" })).headers).toEqual({ origin: "https://app.test", ...basic });
+      expect((await sent(false, url, { origin: "https://app.test", auth: "bob:s@c" })).headers).toEqual({});
+      // A login in the URL: Node's global leaves it out. The app's own header wins.
+      expect((await sent(true, login)).headers).toEqual(basic);
+      expect((await sent(false, login)).headers).toEqual(engine === "bun" ? basic : {});
+      for (const ws of [false, true]) expect((await sent(ws, login, { headers: { Authorization: "Bearer t" } })).headers).toEqual({ authorization: "Bearer t" });
+      // Node's global writes its own Host.
+      expect((await sent(true, url, { headers: { Host: "custom.host" } })).headers).toEqual({ host: "custom.host" });
+      expect((await sent(false, url, { headers: { Host: "custom.host" } })).headers).toEqual(engine === "bun" ? { host: "custom.host" } : {});
+      // One name in two cases: ws sends the last, a Headers both.
+      expect((await sent(true, url, { headers: { "X-A": "1", "x-a": "2" } })).headers).toEqual({ "x-a": "2" });
+      expect((await sent(false, url, { headers: { "X-A": "1", "x-a": "2" } })).headers).toEqual({ "x-a": "1, 2" });
+      // Only Bun reads a single `protocol`.
+      expect((await sent(false, url, { protocol: "v1" })).protocols).toEqual(engine === "bun" ? ["v1"] : []);
+      // An undefined value: ws leaves it out on Bun, and throws on Node.
+      const missing = ok(await h.act({ ws: true, url, undefinedHeader: true }));
+      if (engine === "bun") expect(missing.out).toMatchObject([{ headers: { "x-b": "1" } }]);
+      else expect(missing).toMatchObject({ out: [], result: 'TypeError: Invalid value "undefined" for header "x-a"' });
+      await h.close();
+    }
+  });
+
   test("terminate() is on Bun's global WebSocket only, and closes it with 1006 after the call returns", async () => {
     for (const engine of ["node", "bun"] as const) {
       for (const state of ["connecting", "open"] as const) {
@@ -470,6 +594,8 @@ describe("Bun.serve's websocket handlers", () => {
               fetch(req, server) {
                 const url = new URL(req.url);
                 if (opts.refuse) return new Response("no", { status: 403 });
+                const token = req.headers.get("authorization");
+                if (token !== null) log.push(["token", token, req.headers.get("upgrade"), req.headers.get("host")]);
                 if (url.pathname === "/room" && server.upgrade(req, { data: { user: url.searchParams.get("user") ?? "anon" } })) return undefined;
                 return new Response("not a socket", { status: 400 });
               },
@@ -511,6 +637,20 @@ describe("Bun.serve's websocket handlers", () => {
       { conn: "client/0", from: "server", to: "client", kind: "ws-message", body: { text: "welcome ann" } },
     ]);
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["open", "ann", 1]]);
+  });
+
+  test("the upgrade request has the handshake's own headers", async () => {
+    const h = server();
+    ok(await h.open());
+    const open = ws.open("client/0", "client", "server", "ws://server.tear.test/room?user=ann");
+    ok(await h.deliver({ ...open, headers: { authorization: "Bearer t" } } as Message));
+    ok(await h.deliver({ ...open, conn: "client/1", headers: { authorization: "Bearer u", Host: "custom.host", Upgrade: "other" } } as Message));
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([
+      ["token", "Bearer t", "websocket", "server.tear.test"],
+      ["open", "ann", 1],
+      ["token", "Bearer u", "websocket", "custom.host"],
+      ["open", "ann", 1],
+    ]);
   });
 
   test("frames reach the message handler; publish skips the sender; server.publish reaches everyone", async () => {
@@ -656,6 +796,87 @@ describe("Bun.serve's websocket handlers", () => {
       ...Array(4).fill("Error: ping expects a string, Blob, or BufferSource"),
       ...Array(4).fill("Error: pong expects a string, Blob, or BufferSource"),
     ]);
+  });
+
+  // What Bun 1.4.4, 1.4.5 and 1.5.0 do over a real connection.
+  test("Bun.serve's sockets send a Blob's bytes in the order of the calls, or throw, as Bun does", async () => {
+    type Send = "ping" | "pong" | "send" | "sendBinary";
+    type Socket = Record<Send, (data: unknown) => number> & Record<"publish" | "publishBinary", (topic: string, data: unknown) => number> & { close(): void };
+    let sock: Socket | null = null;
+    let server: { publish(topic: string, data: unknown): number } | null = null;
+    let next: () => unknown = () => null;
+    const h = track(
+      drive(
+        js<null, unknown>({
+          runtime: builtins(),
+          start: () => {
+            server = Bun.serve({
+              port: 3003,
+              fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+              websocket: {
+                open(ws) {
+                  ws.subscribe("room");
+                  sock ??= ws as unknown as Socket;
+                },
+                message() {},
+              },
+            }) as unknown as typeof server;
+            return null;
+          },
+          act: () => next(),
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    for (const conn of ["a/0", "b/0"]) ok(await h.deliver(ws.open(conn, conn[0]!, "server", "ws://server.tear.test/ws")));
+    /** What a call returns or throws, and the frames it sends. */
+    const attempt = async (call: () => unknown): Promise<unknown[]> => {
+      next = () => {
+        try {
+          return call();
+        } catch (err) {
+          return String(err);
+        }
+      };
+      const r = ok(await h.act({}));
+      const frames = json(r.out) as { conn: string; kind: string; body: { bytes: string } }[];
+      return [r.result, ...frames.map((m) => [m.conn, m.kind, Buffer.from(m.body.bytes, "base64").toString("latin1")])];
+    };
+
+    const parts = () => new Blob(["a", new Uint8Array([0, 255]), new Blob(["b"])]);
+    const file = Bun.file(import.meta.path);
+    for (const name of ["ping", "pong"] as const) {
+      const kind = `ws-${name}`;
+      expect(await attempt(() => sock![name](parts()))).toEqual([4, ["a/0", kind, "a\0\xffb"]]);
+      expect(await attempt(() => sock![name](new File(["hello"], "f").slice(1, 3)))).toEqual([2, ["a/0", kind, "el"]]);
+      expect(await attempt(() => sock![name](new Blob([])))).toEqual([0, ["a/0", kind, ""]]);
+      expect(await attempt(() => sock![name](new Blob(["x".repeat(125)])))).toEqual([125, ["a/0", kind, "x".repeat(125)]]);
+      for (const data of ["é".repeat(63), new Uint8Array(126), new ArrayBuffer(126), new Blob(["x".repeat(126)])]) {
+        expect(await attempt(() => sock![name](data))).toEqual(["RangeError: The data size must not be greater than 125 bytes. Received 126 bytes."]);
+      }
+    }
+    for (const name of ["send", "sendBinary"] as const) expect(await attempt(() => sock![name](parts()))).toEqual([4, ["a/0", "ws-message", "a\0\xffb"]]);
+    for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("room", parts()))).toEqual([4, ["b/0", "ws-message", "a\0\xffb"]]);
+    expect((await attempt(() => server!.publish("room", parts()))).slice(1)).toEqual(["a/0", "b/0"].map((conn) => [conn, "ws-message", "a\0\xffb"]));
+    expect(await attempt(() => [sock!.ping(new Blob(["1"])), sock!.sendBinary(Buffer.from("2")), sock!.pong(new Blob(["3"]))])).toEqual([
+      [1, 1, 1],
+      ["a/0", "ws-ping", "1"],
+      ["a/0", "ws-message", "2"],
+      ["a/0", "ws-pong", "3"],
+    ]);
+
+    // Bun can't read a file at once, whatever its size, or whether it exists.
+    const refused = (name: string) => [`Error: ${name} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first`];
+    for (const blob of [file, file.slice(0, 1), new Blob([file]), Bun.file("/no/such/file")]) expect(await attempt(() => sock!.ping(blob))).toEqual(refused("ping"));
+    for (const name of ["pong", "send", "sendBinary"] as const) expect(await attempt(() => sock![name](file))).toEqual(refused(name));
+    for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("nobody", file))).toEqual(refused(name));
+
+    next = () => sock!.close();
+    ok(await h.act({}));
+    for (const data of [parts(), file, new Blob(["x".repeat(126)])]) {
+      for (const name of ["ping", "pong", "send"] as const) expect(await attempt(() => sock![name](data))).toEqual([0]);
+    }
   });
 });
 
@@ -1211,8 +1432,14 @@ describe("the ws package, shimmed", () => {
       for (const data of [{ a: 1 }, true, new Map(), () => 1]) {
         for (const opts of [undefined, { binary: false }]) expect(await send(data, opts)).toEqual(["TypeError", "ERR_INVALID_ARG_TYPE"]);
       }
-      // ws can send a Blob. The shim can't, and says so.
-      expect(await send(new Blob(["x"]))).toEqual(["TypeError", null]);
+      expect(await send(new Blob(["x"]))).toEqual(bytes("x"));
+      expect(await send(new File([], "f"))).toEqual(bytes(""));
+      for (const binary of [false, undefined]) expect(await send(new Blob(["é"]), { binary })).toEqual([{ text: "é" }]);
+      expect(await ping(new Blob(["x".repeat(125)]))).toEqual(bytes("x".repeat(125)));
+      // On Bun, a file's Blob is refused, unless it's too long anyway.
+      expect(await send(Bun.file(import.meta.path))).toEqual(["Error", null]);
+      expect(await ping(Bun.file(import.meta.path).slice(0, 1))).toEqual(["Error", null]);
+      for (const data of ["x".repeat(126), new Blob(["x".repeat(126)]), Bun.file(import.meta.path)]) expect(await ping(data)).toEqual(["RangeError", null]);
       for (const data of [undefined, null, false]) {
         expect(await send(data)).toEqual(bytes(""));
         expect(await send(data, { binary: false })).toEqual([{ text: "" }]);

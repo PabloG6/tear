@@ -313,6 +313,15 @@ pub(crate) fn format_timeout(d: Duration) -> String {
     }
 }
 
+pub(crate) fn with_timeout_hint(problem: String, env: Option<&str>) -> String {
+    match env {
+        Some(env) if problem.starts_with("host timed out after ") => {
+            format!("{problem} (set {env} to raise it)")
+        }
+        _ => problem,
+    }
+}
+
 /// Reads newline-terminated frames from a host's output on a thread of its own, transparently
 /// reassembling multi-chunk frames and failing loudly on truncated chunked EOF.
 pub(crate) fn spawn_frame_reader<R: Read + Send + 'static>(
@@ -588,11 +597,17 @@ impl<L: HostLink> LinkHost<L> {
 
     /// Reads one reply, keeping what every reply carries (the host's clock and its runtime and
     /// database decisions).
-    fn recv_reply(&mut self, op: &str, id: u64, timeout: Duration) -> Result<WireReply, HostError> {
-        let raw = self
-            .link
-            .recv(timeout)
-            .map_err(|problem| self.error(op, id, &problem))?;
+    fn recv_reply(
+        &mut self,
+        op: &str,
+        id: u64,
+        timeout: Duration,
+        timeout_env: Option<&str>,
+    ) -> Result<WireReply, HostError> {
+        let raw = self.link.recv(timeout).map_err(|problem| {
+            let problem = with_timeout_hint(problem, timeout_env);
+            self.error(op, id, &problem)
+        })?;
         record_wire_reply(&raw);
         let mut reply = decode_reassembled_reply(&raw, self.limits)
             .map_err(|e| self.fault(op, id, &e.to_string(), true))?;
@@ -613,6 +628,7 @@ impl<L: HostLink> LinkHost<L> {
         id: u64,
         req: &Request,
         timeout: Duration,
+        timeout_env: Option<&str>,
     ) -> Result<WireReply, HostError> {
         let op = req.op();
         let chunks = self.encode(id, req)?;
@@ -621,7 +637,7 @@ impl<L: HostLink> LinkHost<L> {
                 .send(&chunk)
                 .map_err(|problem| self.error(op, id, &problem))?;
         }
-        let reply = self.recv_reply(op, id, timeout)?;
+        let reply = self.recv_reply(op, id, timeout, timeout_env)?;
         if reply.id != id {
             return Err(self.fault(op, id, &format!("unexpected reply id {}", reply.id), true));
         }
@@ -683,7 +699,12 @@ impl<L: HostLink> LinkHost<L> {
         self.sched.set(None);
         self.db_sched.set(None);
         let id = self.alloc_id();
-        let reply = self.exchange(id, &Request::Describe, self.call_timeout)?;
+        let reply = self.exchange(
+            id,
+            &Request::Describe,
+            self.call_timeout,
+            Some(CALL_TIMEOUT_ENV),
+        )?;
         match &reply.outcome {
             ReplyOutcome::Result(raw) => decode_describe_result(raw)
                 .map(|r| r.tests)
@@ -787,7 +808,8 @@ impl<L: HostLink> LinkHost<L> {
         } else {
             self.open_timeout
         };
-        let reply = match self.exchange(id, &req, open_timeout) {
+        let open_env = fresh.then_some(OPEN_TIMEOUT_ENV);
+        let reply = match self.exchange(id, &req, open_timeout, open_env) {
             Ok(reply) => reply,
             Err(first) => {
                 let restarted = self
@@ -798,7 +820,7 @@ impl<L: HostLink> LinkHost<L> {
                     return Err(first);
                 }
                 // restart reached a brand-new host, whose startup counts against this open.
-                self.exchange(id, &req, self.first_open_timeout)?
+                self.exchange(id, &req, self.first_open_timeout, Some(OPEN_TIMEOUT_ENV))?
             }
         };
         if let ReplyOutcome::Failed(e) = &reply.outcome {
@@ -832,7 +854,7 @@ impl<L: HostLink> LinkHost<L> {
             now_ns,
             calls: calls.to_vec(),
         };
-        let reply = self.exchange(id, &req, self.call_timeout)?;
+        let reply = self.exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))?;
         match &reply.outcome {
             ReplyOutcome::Result(raw) => {
                 let result = decode_choices_result(raw)
@@ -863,7 +885,7 @@ impl<L: HostLink> LinkHost<L> {
             action,
             schedules: self.schedules(),
         };
-        let reply = self.exchange(id, &req, self.call_timeout)?;
+        let reply = self.exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))?;
         let log = self.logs();
         match &reply.outcome {
             ReplyOutcome::Result(raw) => Ok(Acted {
@@ -960,7 +982,7 @@ impl<L: HostLink> LinkHost<L> {
         let mut left = actions.len();
         while left > 0 {
             let wait = deadline.saturating_duration_since(Instant::now());
-            let reply = self.recv_reply("round", first, wait)?;
+            let reply = self.recv_reply("round", first, wait, Some(CALL_TIMEOUT_ENV))?;
             let Some(&i) = index.get(&reply.id) else {
                 return Err(self.fault(
                     "round",
@@ -1034,7 +1056,7 @@ impl<L: HostLink> LinkHost<L> {
             schedules: self.schedules(),
         };
         let reply = self
-            .exchange(id, &req, self.call_timeout)
+            .exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))
             .map_err(|e| e.with_log(self.logs()))?;
         if let ReplyOutcome::Failed(e) = &reply.outcome {
             return Err(self.host_error("turn", id, &reply, e));
@@ -1063,7 +1085,7 @@ impl<L: HostLink> LinkHost<L> {
             now_ns: self.now_ns,
         };
         let reply = self
-            .exchange(id, &req, self.call_timeout)
+            .exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))
             .map_err(|e| e.with_log(self.logs()))?;
         let snapshot = match &reply.outcome {
             ReplyOutcome::Result(raw) => {
@@ -1099,7 +1121,7 @@ impl<L: HostLink> LinkHost<L> {
             now_ns,
             calls: calls.to_vec(),
         };
-        let reply = self.exchange(id, &req, self.call_timeout)?;
+        let reply = self.exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))?;
         match &reply.outcome {
             ReplyOutcome::Plain => {
                 let calls = self
@@ -1135,7 +1157,7 @@ impl<L: HostLink> LinkHost<L> {
             now_ns,
             calls: calls.to_vec(),
         };
-        let reply = self.exchange(id, &req, self.call_timeout)?;
+        let reply = self.exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))?;
         match &reply.outcome {
             ReplyOutcome::Plain => Ok(Checked {
                 failures: Vec::new(),
@@ -1171,7 +1193,12 @@ impl<L: HostLink> LinkHost<L> {
         self.sched.set(None);
         self.db_sched.set(None);
         let id = self.alloc_id();
-        let mut reply = match self.exchange(id, &Request::Close, self.call_timeout) {
+        let mut reply = match self.exchange(
+            id,
+            &Request::Close,
+            self.call_timeout,
+            Some(CALL_TIMEOUT_ENV),
+        ) {
             Ok(reply) => match &reply.outcome {
                 ReplyOutcome::Failed(e) => Err(self.host_error("close", id, &reply, e).message()),
                 _ => Ok(()),
@@ -1454,13 +1481,13 @@ mod tests {
         link.replies.push_back(wrong_id.clone());
         let mut host = LinkHost::<Quiet>::new(link);
         let ((), hashes) = capture_wire_hashes(true, || {
-            assert!(host.recv_reply("close", 1, Duration::ZERO).is_err());
+            assert!(host.recv_reply("close", 1, Duration::ZERO, None).is_err());
             let inner = std::panic::catch_unwind(|| {
                 capture_wire_hashes(false, || panic!("abort nested replay"))
             });
             assert!(inner.is_err());
             let error = host
-                .exchange(1, &Request::Close, Duration::ZERO)
+                .exchange(1, &Request::Close, Duration::ZERO, None)
                 .unwrap_err();
             assert!(error.message().contains("unexpected reply id 7"));
         });
@@ -1791,6 +1818,40 @@ mod tests {
         assert_eq!(
             parse_call_timeout_ms(Some("99999999999999999999999999")),
             MAX_CALL_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn timeout_hint_names_the_env_var() {
+        assert_eq!(
+            format_timeout(Duration::from_secs(10)),
+            "host timed out after 10s"
+        );
+        assert_eq!(
+            with_timeout_hint(
+                format_timeout(Duration::from_secs(10)),
+                Some(CALL_TIMEOUT_ENV)
+            ),
+            "host timed out after 10s (set TEAR_CALL_TIMEOUT_MS to raise it)"
+        );
+        assert_eq!(
+            format_timeout(Duration::from_millis(250)),
+            "host timed out after 0.250s"
+        );
+        assert_eq!(
+            with_timeout_hint(
+                format_timeout(Duration::from_secs(120)),
+                Some(OPEN_TIMEOUT_ENV)
+            ),
+            "host timed out after 120s (set TEAR_OPEN_TIMEOUT_MS to raise it)"
+        );
+        assert_eq!(
+            with_timeout_hint(format_timeout(Duration::from_secs(30)), None),
+            "host timed out after 30s"
+        );
+        assert_eq!(
+            with_timeout_hint("other error".to_owned(), Some(CALL_TIMEOUT_ENV)),
+            "other error"
         );
     }
 

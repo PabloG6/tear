@@ -7,7 +7,7 @@
  * `response` with `stream: true` followed by `chunk`s and `end` or `reset`. A turn's stream heads,
  * chunks and ends go out when {@link Wire.flush} runs.
  */
-import { SystemFailure, headerMapOf, headerOf, raw, webHeaders } from "@tear/host/system";
+import { SystemFailure, handshakeHeaders, headerMapOf, headerOf, protocolsOf, raw, webHeaders } from "@tear/host/system";
 import type { Body, Message, WireMessage } from "@tear/host/system";
 import { PlatformResponse, type TearWebSocket } from "./websocket.ts";
 
@@ -320,8 +320,8 @@ export class Wire {
         entry.state = "waiting";
         this.outbound.set(conn, entry);
         if (upgrade) {
-          const protocols = (headerOf(headers, "sec-websocket-protocol") ?? "").split(",").map((p) => p.trim()).filter((p) => p !== "");
-          this.emit({ conn, from: this.node, to, kind: "ws-open", url, protocols, ...(cf ? { cf: true } : {}) });
+          const protocols = protocolsOf(headerOf(headers, "sec-websocket-protocol"));
+          this.emit({ conn, from: this.node, to, kind: "ws-open", url, protocols, ...handshakeHeaders(new Headers(init?.headers ?? request?.headers)), ...(cf ? { cf: true } : {}) });
         } else this.emit({ conn, from: this.node, to, kind: "request", method, url, headers, body: body === null ? null : bodyOf(body), ...(cf ? { cf: true } : {}) });
       };
       const fail = (err: unknown) => {
