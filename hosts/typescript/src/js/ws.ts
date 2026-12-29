@@ -26,6 +26,7 @@ export const CLOSING = 2;
 export const CLOSED = 3;
 
 const CONTROL: unique symbol = Symbol("tear.ws.control");
+const REFUSED: unique symbol = Symbol("tear.ws.refused");
 const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
 const CLOSE: unique symbol = Symbol("tear.ws.close");
 const ABORTED: unique symbol = Symbol("tear.ws.aborted");
@@ -193,6 +194,7 @@ export class TearClientWebSocket extends EventTarget {
   onerror: ((ev: Event) => unknown) | null = null;
   onclose: ((ev: Event) => unknown) | null = null;
   [ABORTED] = false; // aborted by this side
+  [REFUSED]: number | null = null; // the status that answered the handshake instead of a 101
 
   private readonly port: WsPort;
   readonly conn: string;
@@ -316,14 +318,25 @@ export class TearClientWebSocket extends EventTarget {
         this.fire(closeEvent(m.code, m.reason, true));
         return;
       }
-      case "reset":
-        this.readyState = CLOSED;
-        this.fire(new Event("error"));
-        this.fire(closeEvent(1006, "", false));
+      case "response":
+        if (this.readyState !== CONNECTING) break;
+        this[REFUSED] = m.status;
+        // Nothing reads the body: a streamed one is cut.
+        if ("stream" in m) this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "reset", reason: "refused" });
+        this.failed();
         return;
-      default:
-        throw new SystemFailure("protocol", `a ${m.kind} on WebSocket connection ${m.conn}`);
+      case "reset":
+        this.failed();
+        return;
     }
+    throw new SystemFailure("protocol", `a ${m.kind} on WebSocket connection ${m.conn}`);
+  }
+
+  /** The connection failed, or never opened. */
+  private failed(): void {
+    this.readyState = CLOSED;
+    this.fire(new Event("error"));
+    this.fire(closeEvent(1006, "", false));
   }
 
   /** The trial ended: no more events. */
@@ -676,7 +689,10 @@ export class WsSocket extends EventEmitter {
     // Like ws: a failed handshake is an error; a dropped connection is only a close (1006).
     client.addEventListener("error", () => {
       if (opened) return;
-      this.emit("error", new Error(client[ABORTED] ? "WebSocket was closed before the connection was established" : "WebSocket connection failed"));
+      const status = client[REFUSED];
+      if (client[ABORTED]) this.emit("error", new Error("WebSocket was closed before the connection was established"));
+      else if (status !== null) this.emit("error", new Error(`Unexpected server response: ${status}`));
+      else this.emit("error", Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }));
     });
     client.addEventListener("close", (ev) => {
       const e = ev as unknown as { code: number; reason: string };

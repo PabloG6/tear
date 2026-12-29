@@ -2407,7 +2407,9 @@
         const init = this.readyState === 2; this.readyState = 3; this._q = []; conns.delete(this._conn);
         if (!init) out(this._conn, this._to, { kind: "ws-close", code: m.code, reason: m.reason });
         fire(this, new CloseEvent("close", { code: m.code, reason: m.reason, wasClean: true }));
-      } else if (m.kind === "reset") {
+      } else if (m.kind === "reset" || (m.kind === "response" && this.readyState === 0)) {
+        // A response instead of the handshake's 101 refuses it; nothing reads its body, so a streamed one is cut.
+        if (m.stream) out(this._conn, this._to, { kind: "reset", reason: "refused" });
         this.readyState = 3; this._q = []; conns.delete(this._conn);
         fire(this, new Event("error")); fire(this, new CloseEvent("close", { code: 1006, reason: "", wasClean: false }));
       }

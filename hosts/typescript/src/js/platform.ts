@@ -1305,22 +1305,28 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     s.reader?.cancel(m.reason).catch(() => {});
   }
 
+  /** A connection a peer opened, now being handled. */
+  private serverConn(m: WireMessage, abort: AbortController): ServerConn {
+    const s: ServerConn = { conn: m.conn, peer: m.from, abort, state: "handling", status: 0, headers: {}, parts: [], ended: false, error: undefined, failed: false };
+    this.serverConns.set(m.conn, s);
+    return s;
+  }
+
+  /** What `Bun.serve` answers when its handler throws: the `error` handler's response, else a 500. */
+  private async answerError({ options, server }: Extract<Handler, { kind: "bun" }>, req: Request, err: unknown): Promise<Response> {
+    try {
+      const res: unknown = await options.error?.call(server, err);
+      if (res instanceof Response) return withCookies(req, res);
+    } catch {
+      // As without `error`.
+    }
+    return new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 });
+  }
+
   private async inbound(m: Extract<WireMessage, { kind: "request" }>): Promise<void> {
     const node = this.nodeName();
     const handler = this.handler;
-    const s: ServerConn = {
-      conn: m.conn,
-      peer: m.from,
-      abort: new AbortController(),
-      state: "handling",
-      status: 0,
-      headers: {},
-      parts: [],
-      ended: false,
-      error: undefined,
-      failed: false,
-    };
-    this.serverConns.set(m.conn, s);
+    const s = this.serverConn(m, new AbortController());
     if (handler === null) {
       s.state = "closed";
       this.serverConns.delete(m.conn);
@@ -1335,18 +1341,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       if (handler.kind === "node") {
         res = await handler.server.handle(m.conn, req);
       } else {
-        const { options, server } = handler;
         try {
           res = await this.answer(handler, req);
+          if (res instanceof Response) res = withCookies(req, res);
         } catch (err) {
-          try {
-            res = await options.error?.call(server, err);
-          } catch {
-            // Answered below, as without `error`.
-          }
-          if (!(res instanceof Response)) return this.respond(s, new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 }));
+          res = await this.answerError(handler, req, err);
         }
-        if (res instanceof Response) res = withCookies(req, res);
       }
       this.respond(s, res);
     });
@@ -1356,7 +1356,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   /**
    * A `ws-open` from a peer: a `ws` `WebSocketServer` takes it if one listens on its path, else
    * `Bun.serve`'s route or fetch handler gets it as an upgrade request; `server.upgrade()` accepts it
-   * (`ws-accept`, then the `open` handler), and any other answer refuses it (a `reset`).
+   * (`ws-accept`, then the `open` handler), and any other answer refuses it (a `response`).
+   * Nothing serving is a `reset`.
    */
   private async inboundWs(m: Extract<WireMessage, { kind: "ws-open" }>): Promise<void> {
     const node = this.nodeName();
@@ -1399,8 +1400,16 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const abort = new AbortController();
     const req = new Request(httpUrl, { method: "GET", headers, signal: abort.signal });
     const handler = this.handler;
-    if (handler === null || handler.kind !== "bun" || handler.options.websocket === undefined) {
-      refuse(`${node} serves no WebSockets`);
+    if (handler?.kind !== "bun") {
+      // Another path than its WebSocketServer's: ws refuses with a 400. No upgrade listener: Node
+      // answers as any request.
+      const other = this.wsShimServers.some((w) => w.ownCheck() === null);
+      if (!other && (handler === null || handler.server.listenerCount("upgrade") > 0)) return refuse(`${node} serves no WebSockets`);
+      const s = this.serverConn(m, abort);
+      const ran = await this.run(async () => {
+        this.respond(s, other || handler === null ? new Response("Bad Request", { status: 400 }) : await handler.server.handle(m.conn, req));
+      });
+      if (!ran.done) ran.result.catch(() => {});
       return;
     }
     const { options } = handler;
@@ -1412,7 +1421,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       try {
         res = await this.answer(handler, req, true);
       } catch (err) {
-        res = err;
+        if (pending.upgraded === null) res = await this.answerError(handler, req, err);
       } finally {
         if (this.pendingUpgrades.get(m.conn) === pending) this.pendingUpgrades.delete(m.conn);
       }
@@ -1420,7 +1429,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       if (pending.cancelled) return;
       const up = pending.upgraded;
       if (up === null) {
-        refuse(`${node} refused the upgrade${res instanceof Response ? ` (${res.status})` : res instanceof Error ? ` (${res.message})` : ""}`);
+        this.respond(this.serverConn(m, abort), res instanceof Response ? withCookies(req, res) : res);
         return;
       }
       if (res instanceof Response) this.checkFailed("response-twice", `${m.conn}: the fetch handler upgraded the request and also returned a Response`);

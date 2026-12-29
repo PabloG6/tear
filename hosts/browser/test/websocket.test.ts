@@ -53,6 +53,15 @@ describe("new WebSocket()", () => {
   });
 });
 
+test("a response instead of the handshake's accept fails the connection, and a streamed one is cut", async () => {
+  const refuse = (more: object) => async (h: Harness) => {
+    const r = await h.deliver({ conn: "web/0", kind: "response", status: 401, headers: {}, ...more } as never);
+    expect(r.out).toEqual("stream" in more ? [expect.objectContaining({ conn: "web/0", kind: "reset" })] : []);
+  };
+  expect(await run(OPEN, refuse({ body: { text: "no" } }))).toEqual(["error 3", "close 1006 3"]);
+  expect(await run(OPEN, refuse({ stream: true }))).toEqual(["error 3", "close 1006 3"]);
+});
+
 test("binaryType ignores values it doesn't know", async () => {
   expect(await run(`${OPEN} log.push(ws.binaryType); ws.binaryType = { toString: () => 'arraybuffer' }; ws.binaryType = 'nodebuffer'; log.push(ws.binaryType);
     ws.onmessage = (e) => log.push(e.data instanceof ArrayBuffer);`, async (h) => {

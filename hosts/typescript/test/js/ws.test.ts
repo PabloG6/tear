@@ -560,12 +560,29 @@ describe("Bun.serve's websocket handlers", () => {
     expect((ok(await h.act({ kind: "log" })).result as unknown[]).at(-1)).toEqual(["close", "ann", 1006, ""]);
   });
 
-  test("a fetch handler that answers instead of upgrading refuses the connection with a reset", async () => {
+  test("a fetch handler that answers instead of upgrading refuses the connection with its response", async () => {
     const h = server({ refuse: true });
     ok(await h.open());
     const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
-    expect(json(r.out)).toEqual([{ conn: "a/0", from: "server", to: "a", kind: "reset", reason: "server refused the upgrade (403)" }]);
+    expect(json(r.out)).toEqual([{ conn: "a/0", from: "server", to: "a", kind: "response", status: 403, headers: {}, body: { text: "no" } }]);
   });
+
+  // Each status is what the real server answers.
+  for (const [what, serve, status] of [
+    ["a handler that throws", () => Bun.serve({ websocket: { message() {} }, fetch: () => { throw new Error("boom"); } }), 500],
+    ["an error handler", () => Bun.serve({ websocket: { message() {} }, fetch: () => { throw new Error("boom"); }, error: () => new Response("x", { status: 418 }) }), 418],
+    ["Bun.serve without websocket handlers", () => Bun.serve({ fetch: () => new Response("no", { status: 404 }) }), 404],
+    ["upgrade() without websocket handlers", () => Bun.serve({ fetch: (req, s) => (s.upgrade(req, {} as never), new Response("x")) }), 500],
+    ["a node:http server with no upgrade listener", () => http.createServer((_q, res) => void res.writeHead(401).end()).listen(8080), 401],
+    ["a WebSocketServer on another path", () => new WsServer({ port: 8080, path: "/other" }), 400],
+  ] as const) {
+    test(`${what} refuses the connection with a ${status}`, async () => {
+      const h = track(drive(js<null, null>({ runtime: builtins(), start: () => (serve(), null) }), "server"));
+      ok(await h.open());
+      const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
+      expect(r.out).toMatchObject([{ conn: "a/0", to: "a", kind: "response", status }]);
+    });
+  }
 
   test("Bun.serve ping/pong handlers get data, and ping()/pong() send frames", async () => {
     const log: unknown[] = [];
@@ -1471,6 +1488,37 @@ describe("the ws package, shimmed", () => {
     ]);
   });
 
+  // The messages and codes real ws gives, on Node and on Bun.
+  for (const [what, answer, message, code] of [
+    ["a response", { kind: "response", status: 403, headers: {}, body: { text: "no" } }, "Unexpected server response: 403", undefined],
+    ["a streamed response", { kind: "response", status: 401, headers: {}, stream: true }, "Unexpected server response: 401", undefined],
+    ["a reset", { kind: "reset", reason: "refused" }, "socket hang up", "ECONNRESET"],
+  ] as const) {
+    test(`a connection refused with ${what} fails with ws's error`, async () => {
+      const log: unknown[] = [];
+      const h = track(
+        drive(
+          js<null, null>({
+            runtime: builtins(),
+            start: () => null,
+            act: () => {
+              const sock = new WsSocket("ws://server.tear.test/nope");
+              sock.on("error", (e: Error & { code?: string }) => log.push([e.message, e.code]));
+              sock.on("close", (c: number) => log.push(c));
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      ok(await h.act(null));
+      const r = ok(await h.deliver({ conn: "client/0", from: "server", to: "client", ...answer } as Message));
+      expect(log).toEqual([[message, code], 1006]);
+      // Nothing reads a streamed body, so it's cut.
+      expect(r.out).toMatchObject("stream" in answer ? [{ conn: "client/0", to: "server", kind: "reset" }] : []);
+    });
+  }
+
   test("WsSocket error and abnormal close deliver ErrorEvent and CloseEvent (wasClean: false)", async () => {
     const log: unknown[] = [];
     const h = track(
@@ -1504,8 +1552,8 @@ describe("the ws package, shimmed", () => {
     ok(await h.act({ kind: "connect" }));
     ok(await h.deliver(ws.reset("client/0", "server", "client", "refused")));
     expect(ok(await h.act({ kind: "log" })).result).toEqual([
-      ["ael:error", "error", true, true, "WebSocket connection failed"],
-      ["onerror", "error", true, true, "WebSocket connection failed"],
+      ["ael:error", "error", true, true, "socket hang up"],
+      ["onerror", "error", true, true, "socket hang up"],
       ["ael:close", 1006, "", false],
     ]);
   });
