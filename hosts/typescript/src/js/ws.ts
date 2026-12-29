@@ -13,6 +13,7 @@ import { unescape } from "node:querystring";
 import { SystemFailure } from "../system/contract.ts";
 import { handshakeHeaders } from "../system/headers.ts";
 import type { Body, Message, WireMessage } from "../system/protocol.ts";
+import { connectRefused } from "./http-reset.ts";
 
 /** What the sockets need from the platform. */
 export interface WsPort {
@@ -30,7 +31,7 @@ export const OPEN = 1;
 export const CLOSING = 2;
 export const CLOSED = 3;
 
-const REFUSED: unique symbol = Symbol("tear.ws.refused");
+const FAILURE: unique symbol = Symbol("tear.ws.failure");
 const OUTGOING: unique symbol = Symbol("tear.ws.outgoing");
 const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
 const CLOSE: unique symbol = Symbol("tear.ws.close");
@@ -60,6 +61,18 @@ function withoutLogin(url: string): string {
 }
 
 const basic = (login: string): string => `Basic ${Buffer.from(login).toString("base64")}`;
+
+/** The error `ws` gives for a handshake that failed. */
+function handshakeErrorOf(client: TearClientWebSocket): Error {
+  if (client[ABORTED]) return new Error("WebSocket was closed before the connection was established");
+  const failure = client[FAILURE];
+  if (failure === "refused") return connectRefused(client.url);
+  if (failure === "cut") return Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+  return new Error(`Unexpected server response: ${failure}`);
+}
+
+/** Why a handshake failed: the status that answered it, nothing serving, or a cut connection. */
+type HandshakeFailure = number | "refused" | "cut";
 
 type Frame = string | ArrayBufferLike | ArrayBufferView | Blob;
 type FrameKind = "ws-message" | "ws-ping" | "ws-pong";
@@ -325,7 +338,7 @@ export class TearClientWebSocket extends EventTarget {
   onerror: ((ev: Event) => unknown) | null = null;
   onclose: ((ev: Event) => unknown) | null = null;
   [ABORTED] = false; // aborted by this side
-  [REFUSED]: number | null = null; // the status that answered the handshake instead of a 101
+  [FAILURE]: HandshakeFailure = "cut"; // read once the handshake failed
   readonly [OUTGOING]: Outgoing;
 
   private readonly port: WsPort;
@@ -445,12 +458,13 @@ export class TearClientWebSocket extends EventTarget {
       }
       case "response":
         if (this.readyState !== CONNECTING) break;
-        this[REFUSED] = m.status;
+        this[FAILURE] = m.status;
         // Nothing reads the body: a streamed one is cut.
         if ("stream" in m) this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "reset", reason: "refused" });
         this.failed();
         return;
       case "reset":
+        if (m.refused) this[FAILURE] = "refused";
         this.failed();
         return;
     }
@@ -459,9 +473,14 @@ export class TearClientWebSocket extends EventTarget {
 
   /** The connection failed, or never opened. */
   private failed(): void {
+    const connecting = this.readyState === CONNECTING;
     this.readyState = CLOSED;
-    this.fire(new Event("error"));
+    this.fire(connecting ? this.handshakeError() : new Event("error"));
     this.fire(closeEvent(1006, "", false));
+  }
+
+  protected handshakeError(): Event {
+    return new Event("error");
   }
 
   /** The trial ended: no more events. */
@@ -509,6 +528,18 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
   /** Bun throws a plain `SyntaxError`, not a `DOMException`. */
   protected override longReason(size: number): Error {
     return new SyntaxError(`The close reason must not be greater than 123 UTF-8 bytes. Received ${size} bytes.`);
+  }
+
+  /** Bun says why in the event's message, and puts the code of a lost connection on its error. */
+  protected override handshakeError(): Event {
+    const failure = this[FAILURE];
+    const [reason, code] =
+      failure === "refused" ? ["Failed to connect", "ECONNREFUSED"]
+      : failure === "cut" ? ["Connection ended", "ECONNRESET"]
+      : [`Expected 101 status code: ${failure}`];
+    const message = `WebSocket connection to '${new URL(this.url).href}' failed: ${reason}`;
+    const error = Object.assign(new Error(message), code !== undefined && { code });
+    return new ErrorEvent("error", { message, error });
   }
 
   terminate(): void {
@@ -844,10 +875,7 @@ export class WsSocket extends EventEmitter {
     // Like ws: a failed handshake is an error; a dropped connection is only a close (1006).
     client.addEventListener("error", () => {
       if (opened) return;
-      const status = client[REFUSED];
-      if (client[ABORTED]) this.emit("error", new Error("WebSocket was closed before the connection was established"));
-      else if (status !== null) this.emit("error", new Error(`Unexpected server response: ${status}`));
-      else this.emit("error", Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }));
+      this.emit("error", handshakeErrorOf(client));
     });
     client.addEventListener("close", (ev) => {
       const e = ev as unknown as { code: number; reason: string };

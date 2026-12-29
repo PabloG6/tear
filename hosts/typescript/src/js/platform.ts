@@ -1399,9 +1399,9 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
    */
   private async inboundWs(m: Extract<WireMessage, { kind: "ws-open" }>): Promise<void> {
     const node = this.nodeName();
-    const refuse = (reason: string) => {
+    const reset = (reason: string, refused?: true) => {
       this.closedConns.add(m.conn);
-      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason });
+      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason, ...(refused && { refused }) });
     };
     const httpUrl = m.url.replace(/^ws(s?):/, "http$1:");
     const key = Buffer.from(m.conn.padEnd(16, "=").slice(0, 16)).toString("base64");
@@ -1441,7 +1441,10 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       // Another path than its WebSocketServer's: ws refuses with a 400. No upgrade listener: Node
       // answers as any request.
       const other = this.wsShimServers.some((w) => w.ownCheck() === null);
-      if (!other && (handler === null || handler.server.listenerCount("upgrade") > 0)) return refuse(`${node} serves no WebSockets`);
+      if (!other) {
+        if (handler === null) return reset(`${node} isn't serving`, true);
+        if (handler.server.listenerCount("upgrade") > 0) return reset(`${node} serves no WebSockets`);
+      }
       const s = this.serverConn(m, abort);
       const ran = await this.run(async () => {
         this.respond(s, other || handler === null ? new Response("Bad Request", { status: 400 }) : await handler.server.handle(m.conn, req));
