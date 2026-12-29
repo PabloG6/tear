@@ -69,6 +69,7 @@ const messages: Message[] = [
   { ...base, kind: "enqueue", queue: "emails", body: { text: "welcome" } },
   { ...base, kind: "request", method: "GET", url: "http://server.tear.test/forward", headers: {}, body: null, cf: true },
   { ...base, kind: "ws-open", url: "ws://server.tear.test/forward", protocols: [], cf: true },
+  { ...base, kind: "ws-open", url: "ws://server.tear.test/forward", protocols: [], headers: { authorization: "Bearer t" } },
 ];
 
 const call: OpenCall = {
@@ -140,6 +141,10 @@ describe("system protocol messages", () => {
     expect(() =>
       messageToJson({ conn: "c", from: "a", to: "b", kind: "ws-ping", body: { text: "x".repeat(126) } }),
     ).toThrow(/at most 125 bytes/);
+    for (const kind of ["ws-open", "response"] as const) {
+      const m = messages.find((x) => x.kind === kind)!;
+      expect(() => messageToJson({ ...m, headers: { "x-one": ["only-one"] } } as Message)).toThrow(/headers.x-one' must be a string or an array/);
+    }
     expect(() =>
       messageToJson({ conn: "c", from: "a", to: "b", kind: "ws-pong", body: { bytes: Buffer.alloc(125).toString("base64") } }),
     ).not.toThrow();

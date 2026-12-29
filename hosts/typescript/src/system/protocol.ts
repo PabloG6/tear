@@ -61,7 +61,7 @@ export type MessagePayload =
   | { readonly kind: "chunk"; readonly body: Body }
   | { readonly kind: "end" }
   | { readonly kind: "reset"; readonly reason: string; readonly refused?: true }
-  | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[]; readonly cf?: true }
+  | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[]; readonly headers?: HeaderMap; readonly cf?: true }
   | { readonly kind: "ws-accept"; readonly protocol: string | null }
   | { readonly kind: "ws-message"; readonly body: Body }
   | { readonly kind: "ws-ping"; readonly body?: Body }
@@ -948,6 +948,7 @@ function payloadToJson(m: MessagePayload): Record<string, unknown> {
       break;
     case "ws-open":
       Object.assign(out, { url: m.url, protocols: [...m.protocols] });
+      if (m.headers !== undefined && Object.keys(m.headers).length > 0) out["headers"] = checkHeaders(m.headers);
       if (m.cf !== undefined) {
         if (m.cf !== true) throw new ProtocolError("field 'cf' must be true when present");
         out["cf"] = true;
@@ -1240,7 +1241,7 @@ const MESSAGE_FIELDS: Record<MessageKind, readonly string[]> = {
   chunk: ["body"],
   end: [],
   reset: ["reason", "refused"],
-  "ws-open": ["url", "protocols", "cf"],
+  "ws-open": ["url", "protocols", "headers", "cf"],
   "ws-accept": ["protocol"],
   "ws-message": ["body"],
   "ws-ping": ["body"],
@@ -1298,7 +1299,7 @@ function readPayload(r: Reader, o: Obj, kind: MessageKind): MessagePayload {
     case "ws-open": {
       const cf = "cf" in o ? o["cf"] : undefined;
       if (cf !== undefined && cf !== true) r.fail("'cf' must be true when present");
-      return { kind, url: r.nonEmpty(o, "url"), protocols: r.strings(o, "protocols"), ...(cf === true ? { cf: true as const } : {}) };
+      return { kind, url: r.nonEmpty(o, "url"), protocols: r.strings(o, "protocols"), ...("headers" in o ? { headers: r.headers(o, "headers") } : {}), ...(cf === true ? { cf: true as const } : {}) };
     }
     case "ws-accept":
       return { kind, protocol: r.strOrNull(o, "protocol") };

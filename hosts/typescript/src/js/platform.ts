@@ -15,7 +15,7 @@ import { isRing1Active } from "../system/tear-shm.ts";
 import { thrownMessage } from "../system/thrown.ts";
 import { type HeaderMap, type Message, type NodeInfo, type Schedule, type ScheduleLog, type SystemEvent, type SystemOpenRequest, type WireMessage, emptyLog } from "../system/protocol.ts";
 import { serveSystem, SystemHostDispatcher } from "../system/dispatcher.ts";
-import { headerMapOf, headerOf, webHeaders } from "../system/headers.ts";
+import { headerMapOf, headerOf, protocolsOf, webHeaders } from "../system/headers.ts";
 import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
 import { fetchRefusedError, fetchResetError } from "./http-reset.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
@@ -27,6 +27,8 @@ import { type HttpPort, TearHttpServer, clientRequest, incoming } from "./node-h
 import { builtins } from "../builtins/runtime.ts";
 import {
   type BunWebSocketHandlers,
+  WS_PACKAGE,
+  type WebSocketInit,
   type WsPort,
   type WsServerHost,
   WsServer,
@@ -35,6 +37,7 @@ import {
   TearClientWebSocket,
   TearServerWebSocket,
   Topics,
+  basicAuth,
   setWsServerHostLookup,
   wsServerHandlers,
 } from "./ws.ts";
@@ -1067,16 +1070,24 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   /** `new WebSocket(url, protocols)` in-band, or an escape for a destination outside the system. */
-  webSocket(url: string, protocols: string[]): object {
+  webSocket(url: string, protocols: string[], headers = new Headers(), init: WebSocketInit = {}): object {
     const route = this.route(url);
     if (route === undefined || !/^wss?:/.test(url)) throw this.escape("WebSocket", url);
     const conn = `${this.nodeName()}/${this.nextConn++}`;
-    // The configured engine's default; without one, that of the runtime this host runs on.
-    const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
+    const engine = this.engine();
+    if (engine === "bun") {
+      // Only Bun reads a single `protocol` and the URL's login.
+      if (protocols.length === 0 && init.protocol) protocols = [init.protocol];
+      const login = basicAuth(url);
+      if (login !== null && !headers.has("authorization")) headers.set("authorization", login);
+    } else if (init[WS_PACKAGE] !== true) headers.delete("host"); // Node's global writes its own.
+    // Asked for in the header and as an argument: Bun sends the header's, Node both.
+    const inHeader = protocolsOf(headers.get("sec-websocket-protocol"));
+    if (inHeader.length > 0) protocols = engine === "node" ? [...inHeader, ...protocols] : inHeader;
     const ws =
       engine === "node"
-        ? new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, "blob")
-        : new TearBunClientWebSocket(this.wsPort, conn, route.name, url, protocols, "nodebuffer");
+        ? new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, "blob", headers)
+        : new TearBunClientWebSocket(this.wsPort, conn, route.name, url, protocols, "nodebuffer", headers);
     this.wsClients.set(conn, ws);
     return ws;
   }
@@ -1088,7 +1099,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
 
   /** The `ws` package's `WebSocket` client, as the shim over the in-band `WebSocket`. */
   wsClient(args: unknown[]): object {
-    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined);
+    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined, args[2] as ConstructorParameters<typeof WsSocket>[2], this.engine());
+  }
+
+  /** The configured engine; without one, that of the runtime this host runs on. */
+  private engine(): "bun" | "node" {
+    return this.options.engine ?? (isBunRuntime ? "bun" : "node");
   }
 
   captureWsServer(server: WsServer): void {
@@ -1300,7 +1316,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         }
         return;
       case "reset": {
-        const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
+        const engine = this.engine();
         const was = c.state;
         const err =
           was === "waiting" && m.refused === true
@@ -1390,14 +1406,13 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const httpUrl = m.url.replace(/^ws(s?):/, "http$1:");
     const key = Buffer.from(m.conn.padEnd(16, "=").slice(0, 16)).toString("base64");
     const parsedUrl = new URL(httpUrl);
-    const headers: Record<string, string> = {
-      upgrade: "websocket",
-      connection: "Upgrade",
-      "sec-websocket-version": "13",
-      "sec-websocket-key": key,
-      host: parsedUrl.host,
-    };
-    if (m.protocols.length > 0) headers["sec-websocket-protocol"] = m.protocols.join(", ");
+    const headers = webHeaders(m.headers ?? {});
+    if (!headers.has("host")) headers.set("host", parsedUrl.host);
+    headers.set("upgrade", "websocket");
+    headers.set("connection", "Upgrade");
+    headers.set("sec-websocket-version", "13");
+    headers.set("sec-websocket-key", key);
+    if (m.protocols.length > 0) headers.set("sec-websocket-protocol", m.protocols.join(", "));
     const shim = this.wsShimServers.find((w) => w.accepts(parsedUrl));
     if (shim !== undefined) {
       const check = shim.ownCheck();
@@ -1405,7 +1420,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       const req = incoming({
         method: "GET",
         url: parsedUrl.pathname + parsedUrl.search,
-        headers: new Headers(headers),
+        headers,
       });
       (req.socket as { encrypted: boolean }).encrypted = parsedUrl.protocol === "https:";
       req.complete = true;

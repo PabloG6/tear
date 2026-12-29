@@ -9,7 +9,9 @@
  * `bufferedAmount` is always 0.
  */
 import { EventEmitter } from "node:events";
+import { unescape } from "node:querystring";
 import { SystemFailure } from "../system/contract.ts";
+import { handshakeHeaders } from "../system/headers.ts";
 import type { Body, Message, WireMessage } from "../system/protocol.ts";
 
 /** What the sockets need from the platform. */
@@ -33,8 +35,31 @@ const OUTGOING: unique symbol = Symbol("tear.ws.outgoing");
 const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
 const CLOSE: unique symbol = Symbol("tear.ws.close");
 const ABORTED: unique symbol = Symbol("tear.ws.aborted");
+/** Set on the options of a socket the `ws` shim opens, which writes its headers as `ws` does. */
+export const WS_PACKAGE: unique symbol = Symbol("tear.ws.package");
 const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
 const WS_FOR_ATTR: unique symbol = Symbol("tear.ws.forAttr");
+
+/** What the `WebSocket` global's options object says beyond its headers and protocols. */
+export interface WebSocketInit {
+  readonly protocol?: string;
+  readonly [WS_PACKAGE]?: true;
+}
+
+/** The `authorization` header for the login in `url`, or null without one. */
+export function basicAuth(url: string): string | null {
+  if (!URL.canParse(url)) return null;
+  const { username, password } = new URL(url);
+  return username || password ? basic(`${unescape(username)}:${unescape(password)}`) : null;
+}
+
+/** `url` as the server sees it: without a login. */
+function withoutLogin(url: string): string {
+  if (basicAuth(url) === null) return url;
+  return Object.assign(new URL(url), { username: "", password: "" }).href;
+}
+
+const basic = (login: string): string => `Basic ${Buffer.from(login).toString("base64")}`;
 
 type Frame = string | ArrayBufferLike | ArrayBufferView | Blob;
 type FrameKind = "ws-message" | "ws-ping" | "ws-pong";
@@ -315,6 +340,7 @@ export class TearClientWebSocket extends EventTarget {
     url: string,
     protocols: readonly string[],
     binaryType: TearClientWebSocket["binaryType"],
+    headers = new Headers(),
   ) {
     super();
     this.port = port;
@@ -323,7 +349,7 @@ export class TearClientWebSocket extends EventTarget {
     this.url = url;
     this[OUTGOING] = new Outgoing(port, conn, to);
     this.binaryType = binaryType;
-    port.send({ conn, from: port.node(), to, kind: "ws-open", url, protocols: [...protocols] });
+    port.send({ conn, from: port.node(), to, kind: "ws-open", url: withoutLogin(url), protocols: [...protocols], ...handshakeHeaders(headers) });
   }
 
   send(data: Frame): void {
@@ -748,6 +774,13 @@ export class TearServerWebSocket<Data = unknown> {
 // ---------------------------------------------------------------------------------------------
 // The `ws` package, shimmed
 
+/** What the shim reads of `ws`'s client options. */
+interface WsClientOptions {
+  headers?: Record<string, string | number | readonly string[] | undefined>;
+  origin?: string;
+  auth?: string;
+}
+
 /** A `ws`-style socket over an in-band connection (server side, or wrapping a client). */
 export class WsSocket extends EventEmitter {
   static readonly CONNECTING = CONNECTING;
@@ -770,14 +803,32 @@ export class WsSocket extends EventEmitter {
   };
   private closePending = false; // ws stays CLOSING until close fires
 
-  constructor(address: string | URL | { server: TearServerWebSocket }, protocols?: string | string[]) {
+  constructor(address: string | URL | { server: TearServerWebSocket }, protocols?: string | string[] | WsClientOptions, options?: WsClientOptions, engine?: "bun" | "node") {
     super();
     if (typeof address === "object" && address !== null && "server" in address) {
       this.inner = address.server;
       return;
     }
-    const WS = globalThis.WebSocket as unknown as new (url: string, protocols?: string | string[]) => TearClientWebSocket;
-    const client = new WS(String(address), protocols);
+    const WS = globalThis.WebSocket as unknown as new (url: string, protocols?: string | string[] | object) => TearClientWebSocket;
+    // As ws reads its arguments: the options may come second.
+    const second = typeof protocols === "object" && protocols !== null && !Array.isArray(protocols);
+    const asked = second ? undefined : (protocols as string | string[] | undefined);
+    const opts = (second ? (protocols as WsClientOptions) : options) ?? {};
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(opts.headers ?? {})) {
+      if (v === undefined) {
+        if (engine === "node") throw Object.assign(new TypeError(`Invalid value "undefined" for header "${k}"`), { code: "ERR_HTTP_INVALID_HEADER_VALUE" });
+        continue;
+      }
+      headers.delete(k);
+      for (const one of [v].flat()) headers.append(k, String(one));
+    }
+    // Its protocols argument and its options win over the headers, and a login loses to one.
+    if (asked != null && asked.length > 0) headers.delete("sec-websocket-protocol");
+    if (opts.origin) headers.set("origin", opts.origin);
+    const login = basicAuth(String(address)) ?? (opts.auth ? basic(opts.auth) : null);
+    if (login !== null && !headers.has("authorization")) headers.set("authorization", login);
+    const client = new WS(String(address), { protocols: asked, headers, [WS_PACKAGE]: true });
     this.inner = client;
     client.binaryType = "nodebuffer";
     this.closePending = true;

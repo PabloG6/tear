@@ -425,6 +425,121 @@ describe("the client WebSocket", () => {
     }
   });
 
+  test("the handshake carries the client's own headers, from the global and from ws", async () => {
+    const h = track(
+      drive(
+        js<null, { kind: string }>({
+          runtime: builtins(),
+          start: () => null,
+          act: (_app, a) => {
+            const headers = { Authorization: "Bearer t" };
+            if (a.kind === "global") new (WebSocket as unknown as new (url: string, init: object) => WebSocket)("ws://server.tear.test/x", { headers, protocols: ["v1"] });
+            else if (a.kind === "ws") new WsSocket("ws://server.tear.test/x", "v1", { headers });
+            else new WebSocket("ws://server.tear.test/x", "v1");
+            return "ok";
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await h.open());
+    for (const kind of ["global", "ws"]) {
+      expect(ok(await h.act({ kind })).out).toMatchObject([{ kind: "ws-open", protocols: ["v1"], headers: { authorization: "Bearer t" } }]);
+    }
+    expect(ok(await h.act({ kind: "plain" })).out[0]).not.toHaveProperty("headers");
+  });
+
+  test("a sec-websocket-protocol header asks for subprotocols, as each engine's client and ws send them", async () => {
+    for (const engine of ["node", "bun"] as const) {
+      const h = track(
+        drive(
+          js<null, { ws: boolean; second?: boolean; protocols?: string[]; headers: Record<string, string | number | string[]> }>({
+            runtime: builtins(),
+            engine,
+            start: () => null,
+            act: (_app, a) => {
+              if (a.second) new WsSocket("ws://server.tear.test/x", { headers: a.headers });
+              else if (a.ws) new WsSocket("ws://server.tear.test/x", a.protocols, { headers: a.headers });
+              else new (WebSocket as unknown as new (url: string, init: object) => WebSocket)("ws://server.tear.test/x", { headers: a.headers, protocols: a.protocols });
+              return "ok";
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      const opened = async (ws: boolean, headers: Record<string, string | string[]>, protocols?: string[]) => {
+        const { protocols: asked, headers: own } = ok(await h.act({ ws, headers, protocols })).out[0] as Extract<Message, { kind: "ws-open" }>;
+        return { asked, own };
+      };
+      const list = { "Sec-WebSocket-Protocol": "chat, superchat" };
+      for (const ws of [false, true]) expect(await opened(ws, list)).toEqual({ asked: ["chat", "superchat"], own: undefined });
+      // Given both ways: Bun sends the header's, Node the header's and then the argument's, ws the argument's.
+      expect((await opened(false, list, ["v1"])).asked).toEqual(engine === "bun" ? ["chat", "superchat"] : ["chat", "superchat", "v1"]);
+      expect((await opened(true, list, ["v1"])).asked).toEqual(["v1"]);
+      // ws takes several values for one header.
+      expect((await opened(true, { "x-multi": ["a", "b"] })).own).toEqual({ "x-multi": "a, b" });
+      const second = ok(await h.act({ ws: true, second: true, headers: { "x-multi": ["a", "b"], "x-n": 5 } })).out;
+      expect(second).toMatchObject([{ protocols: [], headers: { "x-multi": "a, b", "x-n": "5" } }]);
+      await h.close();
+    }
+  });
+
+  test("the handshake's headers are the ones each engine's client and ws write", async () => {
+    type Init = { headers?: Record<string, unknown>; origin?: string; auth?: string; protocol?: string };
+    const url = "ws://server.tear.test/x";
+    const login = "ws://bob:s%40c@server.tear.test/x";
+    const basic = { authorization: `Basic ${Buffer.from("bob:s@c").toString("base64")}` };
+    for (const engine of ["node", "bun"] as const) {
+      const h = track(
+        drive(
+          js<null, { ws: boolean; url: string; init?: Init | null; undefinedHeader?: boolean }>({
+            runtime: builtins(),
+            engine,
+            start: () => null,
+            act: (_app, a) => {
+              const init = a.undefinedHeader ? { headers: { "x-a": undefined, "x-b": "1" } } : a.init;
+              try {
+                if (a.ws) new WsSocket(a.url, init as object, undefined, engine);
+                else new (WebSocket as unknown as new (url: string, init?: object | null) => object)(a.url, init);
+              } catch (err) {
+                return String(err);
+              }
+              return "ok";
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      const sent = async (ws: boolean, url: string, init?: Init | null) => {
+        const { url: to, protocols, headers = {} } = ok(await h.act({ ws, url, ...(init === undefined ? {} : { init }) })).out[0] as Extract<Message, { kind: "ws-open" }>;
+        expect(to).toBe("ws://server.tear.test/x"); // a login is never in the URL a server sees
+        return { protocols, headers };
+      };
+      // ws writes headers from its options too; the global WebSocket has no such options.
+      expect((await sent(true, url, { origin: "https://app.test", auth: "bob:s@c" })).headers).toEqual({ origin: "https://app.test", ...basic });
+      expect((await sent(false, url, { origin: "https://app.test", auth: "bob:s@c" })).headers).toEqual({});
+      // A login in the URL: Node's global leaves it out. The app's own header wins.
+      expect((await sent(true, login)).headers).toEqual(basic);
+      expect((await sent(false, login)).headers).toEqual(engine === "bun" ? basic : {});
+      for (const ws of [false, true]) expect((await sent(ws, login, { headers: { Authorization: "Bearer t" } })).headers).toEqual({ authorization: "Bearer t" });
+      // Node's global writes its own Host.
+      expect((await sent(true, url, { headers: { Host: "custom.host" } })).headers).toEqual({ host: "custom.host" });
+      expect((await sent(false, url, { headers: { Host: "custom.host" } })).headers).toEqual(engine === "bun" ? { host: "custom.host" } : {});
+      // One name in two cases: ws sends the last, a Headers both.
+      expect((await sent(true, url, { headers: { "X-A": "1", "x-a": "2" } })).headers).toEqual({ "x-a": "2" });
+      expect((await sent(false, url, { headers: { "X-A": "1", "x-a": "2" } })).headers).toEqual({ "x-a": "1, 2" });
+      // Only Bun reads a single `protocol`.
+      expect((await sent(false, url, { protocol: "v1" })).protocols).toEqual(engine === "bun" ? ["v1"] : []);
+      // An undefined value: ws leaves it out on Bun, and throws on Node.
+      const missing = ok(await h.act({ ws: true, url, undefinedHeader: true }));
+      if (engine === "bun") expect(missing.out).toMatchObject([{ headers: { "x-b": "1" } }]);
+      else expect(missing).toMatchObject({ out: [], result: 'TypeError: Invalid value "undefined" for header "x-a"' });
+      await h.close();
+    }
+  });
+
   test("terminate() is on Bun's global WebSocket only, and closes it with 1006 after the call returns", async () => {
     for (const engine of ["node", "bun"] as const) {
       for (const state of ["connecting", "open"] as const) {
@@ -479,6 +594,8 @@ describe("Bun.serve's websocket handlers", () => {
               fetch(req, server) {
                 const url = new URL(req.url);
                 if (opts.refuse) return new Response("no", { status: 403 });
+                const token = req.headers.get("authorization");
+                if (token !== null) log.push(["token", token, req.headers.get("upgrade"), req.headers.get("host")]);
                 if (url.pathname === "/room" && server.upgrade(req, { data: { user: url.searchParams.get("user") ?? "anon" } })) return undefined;
                 return new Response("not a socket", { status: 400 });
               },
@@ -520,6 +637,20 @@ describe("Bun.serve's websocket handlers", () => {
       { conn: "client/0", from: "server", to: "client", kind: "ws-message", body: { text: "welcome ann" } },
     ]);
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["open", "ann", 1]]);
+  });
+
+  test("the upgrade request has the handshake's own headers", async () => {
+    const h = server();
+    ok(await h.open());
+    const open = ws.open("client/0", "client", "server", "ws://server.tear.test/room?user=ann");
+    ok(await h.deliver({ ...open, headers: { authorization: "Bearer t" } } as Message));
+    ok(await h.deliver({ ...open, conn: "client/1", headers: { authorization: "Bearer u", Host: "custom.host", Upgrade: "other" } } as Message));
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([
+      ["token", "Bearer t", "websocket", "server.tear.test"],
+      ["open", "ann", 1],
+      ["token", "Bearer u", "websocket", "custom.host"],
+      ["open", "ann", 1],
+    ]);
   });
 
   test("frames reach the message handler; publish skips the sender; server.publish reaches everyone", async () => {

@@ -156,10 +156,14 @@ const ACT_TIMEOUT_MS = 30_000;
 const REPORT_TIMEOUT_MS = 10_000;
 const SETTLE_ROUNDS = 20;
 const GONE_WAIT_MS = 1_000;
+const NAVIGATION_WAIT_MS = 2_000;
+const HELD_TIMER_WAIT_MS = 5_000;
 const MAX_RAF_STEPS = 64;
 const MAX_VIRTUAL_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
 const NS_PER_MS = 1_000_000n;
 
+/** Whether a due timer is still held, or a pending navigation's id and the document whose due timer it holds. */
+type MoreHeld = boolean | { readonly navigation: string; readonly holding: string | null };
 type ShimGlobal = {
   __tear?: {
     settled(): Promise<Settled>;
@@ -168,7 +172,7 @@ type ShimGlobal = {
     pinned?(): string | null;
     state(from: number, fromTimer?: number, fromRaf?: number): PageState;
     setCeiling(ms: number, inAct: boolean): void;
-    flushHeld(targetMs: number): boolean | Promise<boolean>;
+    flushHeld(targetMs: number): MoreHeld | Promise<MoreHeld>;
     cancelTimerNavigation(url: string): void;
     hasObservers?(): boolean;
     needsAnimFrame?(): boolean;
@@ -229,6 +233,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private cdp: CDPSession | null = null;
   private readonly popupCdps = new Map<Page, CDPSession>();
   private readonly popupInits = new Set<Promise<void>>();
+  /** When the host first saw each pending navigation, by id. */
+  private readonly navigatingSince = new Map<string, number>();
   private baseFrameTicksMs = 1000;
   /** tear's virtual clock in ms (never drifts from T). */
   private virtualMs = 0;
@@ -411,6 +417,13 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       try {
         void request.frame().evaluate((url) => (globalThis as unknown as ShimGlobal).__tear?.cancelTimerNavigation(url), original.url()).catch(() => {});
       } catch { /* A popup's first request can fail before it has a frame. */ }
+    });
+    context.on("download", (download) => {
+      if (this.context !== context) return;
+      // Playwright doesn't say which frame started the download; the shim ignores a URL that isn't its own pending navigation.
+      for (const frame of download.page().frames()) {
+        void frame.evaluate((url) => (globalThis as unknown as ShimGlobal).__tear?.cancelTimerNavigation(url), download.url()).catch(() => {});
+      }
     });
     await context.route("**/*", (route) => (this.context === context ? this.serve(route) : route.abort("blockedbyclient").catch(() => {})));
     await context.routeWebSocket(/.*/, (ws) => {
@@ -798,6 +811,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.clockUnpinned = null;
     this.subframeDocChains = new WeakMap();
     this.heldFrames.clear();
+    this.navigatingSince.clear();
     this.frameNavGen.clear();
     for (const waiters of this.heldWaiters.values()) {
       for (const wake of waiters) wake();
@@ -940,12 +954,29 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const page = this.pageRef;
     if (page === null) return;
     const flush = (m: number) => (globalThis as unknown as ShimGlobal).__tear?.flushHeld(m);
-    for (const frame of [page.mainFrame(), ...(await this.otherFrames())]) {
-      // Each batch shares a deadline and realm. The shim stops if that document is navigating.
-      let more: boolean | null;
-      do {
-        more = await this.inFrame(frame, flush, targetMs);
-      } while (more);
+    const frames = [page.mainFrame(), ...(await this.otherFrames())];
+    // Chromium commits or cancels a navigation in real time. Later stops must not overtake it.
+    for (let waiting = true; waiting; ) {
+      waiting = false;
+      for (const frame of frames) {
+        // Each batch shares a deadline and realm. The shim stops if that document is navigating.
+        let more: MoreHeld | null;
+        do {
+          more = await this.inFrame(frame, flush, targetMs);
+        } while (more === true);
+        if (!more) continue;
+        const since = this.navigatingSince.get(more.navigation) ?? Date.now();
+        this.navigatingSince.set(more.navigation, since);
+        const waited = Date.now() - since;
+        if (more.holding !== null && waited > HELD_TIMER_WAIT_MS) {
+          throw new SystemFailure("defect", `browser(): a timer in ${more.holding} is due, but a navigation of that page or one around it has neither replaced it nor ended in ${HELD_TIMER_WAIT_MS} ms`);
+        }
+        if (more.holding !== null || waited <= NAVIGATION_WAIT_MS) waiting = true;
+      }
+      if (!waiting) break;
+      // Frames served one after another need Blink to run before the next one can load.
+      if (this.heldFrames.size > 0) await this.pulsePinned(BigInt(Math.round(this.virtualMs)) * NS_PER_MS);
+      await realDelay(2);
     }
   }
 
