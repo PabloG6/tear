@@ -2125,7 +2125,8 @@ fn system_step_lines(s: &Value) -> Vec<String> {
 fn iso_ms(ns: u64) -> String {
     let ms = ns / 1_000_000;
     let (days, ms) = (ms / 86_400_000, ms % 86_400_000);
-    // Days to a date, counting years from March so that a leap day ends one.
+    // Days to a date with Howard Hinnant's `civil_from_days`, which counts years from March so that a
+    // leap day ends one: https://howardhinnant.github.io/date_algorithms.html#civil_from_days
     let z = days + 719_468;
     let (era, doe) = (z / 146_097, z % 146_097);
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
