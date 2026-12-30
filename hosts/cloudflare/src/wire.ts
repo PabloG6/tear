@@ -7,6 +7,7 @@
  * `response` with `stream: true` followed by `chunk`s and `end` or `reset`. A turn's stream heads,
  * chunks and ends go out when {@link Wire.flush} runs.
  */
+import { harmlessRejections } from "@tear/host/builtins";
 import { SystemFailure, handshakeHeaders, headerMapOf, headerOf, protocolsOf, raw, webHeaders } from "@tear/host/system";
 import type { Body, Message, WireMessage } from "@tear/host/system";
 import { PlatformResponse, type TearWebSocket } from "./websocket.ts";
@@ -106,8 +107,32 @@ interface Inbound {
   pumpBytes: number;
 }
 
+/**
+ * Keeps a refused `fetch` that the app leaves unhandled from ending the process, as on workerd. Any
+ * other rejection gets what it would without this listener: rejected again, it ends the process.
+ */
+const onUnhandled = (reason: unknown): void => {
+  if (harmlessRejections.has(reason as object) || process.listenerCount("unhandledRejection") > 1) return;
+  process.off("unhandledRejection", onUnhandled);
+  void Promise.reject(reason);
+};
+
+/** What I/O at the top of a Worker's file gets, in workerd's words. The Worker runs if it doesn't wait for it. */
+function refusedAtTop(): Promise<never> {
+  const err = new Error(
+    "Disallowed operation called within global scope. Asynchronous I/O (ex: fetch() or connect()), setting a timeout, and generating random values are not allowed within global scope. To fix this error, perform this operation within a handler. https://developers.cloudflare.com/workers/runtime-apis/handlers/",
+  );
+  harmlessRejections.add(err);
+  if (!process.listeners("unhandledRejection").includes(onUnhandled)) process.on("unhandledRejection", onUnhandled);
+  const refused = Promise.reject(err);
+  refused.catch(() => {});
+  return refused;
+}
+
 export interface WireOptions {
   readonly node: string;
+  /** Whether the Worker's file is loading: code at its top level can't `fetch`. */
+  readonly loading?: () => boolean;
   /** Every peer's and fake service's address (`open.urls`). */
   readonly urls: Readonly<Record<string, string>>;
   readonly send: (message: Message) => void;
@@ -233,6 +258,8 @@ export class Wire {
     } catch {
       origin = null;
     }
+    const loading = this.opts.loading?.() === true;
+    if (loading && (protocol === "data:" || protocol === "blob:")) return refusedAtTop();
     if (protocol === "data:") {
       // Pure in-memory decoding with no network traffic, as the js() host treats it (its T34
       // case): pass it to the raw fetch, tracked as local work so the node is not quiet until it
@@ -258,6 +285,7 @@ export class Wire {
       this.failures.push(failure);
       return Promise.reject(failure);
     }
+    if (loading) return refusedAtTop();
     return this.request(to, input, init);
   }) as typeof globalThis.fetch;
 

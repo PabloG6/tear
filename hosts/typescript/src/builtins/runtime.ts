@@ -444,6 +444,9 @@ class NodeRuntime implements ActiveNode {
   }
 }
 
+/** Errors an app can leave unhandled, because the platform being simulated carries on after them. */
+export const harmlessRejections = new WeakSet<object>();
+
 /**
  * Patches the globals onto tear's clock and a seeded random stream per node, and runs each
  * invocation until the node is quiet: due timers fire in due-then-registration order, and
@@ -474,7 +477,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
    * so a sibling runtime in the same process (two hosts in one test) is never blamed.
    */
   private readonly onUnhandled = (reason: unknown, promise: Promise<unknown>) => {
-    if (this.current === null || active()?.owner !== this) return;
+    if (this.current === null || active()?.owner !== this || harmlessRejections.has(reason as object)) return;
     this.current.rejections.set(promise, reason);
   };
   /** A rejection handled after it was reported (`try { await slow; await fast } catch`) fails nothing. */

@@ -71,6 +71,7 @@ import {
   type WireMessage,
   emptyLog,
   raw,
+  rawMacrotask,
   serveSystem,
   webHeaders,
 } from "@tear/host/system";
@@ -324,6 +325,8 @@ interface Trial {
   /** One copy of the Worker's module per isolate (`worker`, or a Durable Object class). */
   readonly isolates: Map<string, Record<string, unknown>>;
   readonly isolateGen: Map<string, number>;
+  /** An isolate's copy of the Worker's module is loading. */
+  loading: boolean;
   worker: Wire;
   workerEnv: Record<string, unknown>;
   readonly workerScheduler: StepScheduler;
@@ -579,6 +582,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       no: ++trials,
       isolates: new Map(),
       isolateGen: new Map(),
+      loading: false,
       worker: null as unknown as Wire,
       workerEnv: {},
       workerScheduler: new StepScheduler(),
@@ -1165,19 +1169,30 @@ export class CloudflarePlatform implements PlatformAdapter {
    * The isolate's copy of the Worker's module (imported once per isolate per trial), loaded as
    * `node`'s own code (the Worker, or the object being instantiated): under a runtime other than
    * `effect()` the node is entered first, so its top level reads the node's clock and seed, and
-   * traffic it starts goes to the node's wire (failing the request), never to the OS.
+   * traffic it starts goes to the node's wire (which refuses it), never to the OS.
    */
   private async isolate(t: Trial, key: string, node = this.workerNode): Promise<Record<string, unknown>> {
     const have = t.isolates.get(key);
     if (have !== undefined) return have;
     const spec = `${this.wrangler.main}?tear-isolate=${t.no}.${encodeURIComponent(key)}.${t.isolateGen.get(key) ?? 0}`;
+    const load = async () => {
+      const loaded = (await import(spec)) as Record<string, unknown>;
+      // An async function that the file calls without waiting for it can still get to a fetch.
+      await rawMacrotask();
+      return loaded;
+    };
     let mod: Record<string, unknown>;
-    if (t.runtime instanceof EffectRuntimeAdapter) {
-      t.runtime.attach(node);
-      mod = await t.runtime.within(node, () => import(spec) as Promise<Record<string, unknown>>);
-    } else {
-      (t.runtime as Partial<WireRouting>).enterNode?.(node);
-      mod = (await import(spec)) as Record<string, unknown>;
+    t.loading = true;
+    try {
+      if (t.runtime instanceof EffectRuntimeAdapter) {
+        t.runtime.attach(node);
+        mod = await t.runtime.within(node, load);
+      } else {
+        (t.runtime as Partial<WireRouting>).enterNode?.(node);
+        mod = await load();
+      }
+    } finally {
+      t.loading = false;
     }
     t.isolates.set(key, mod);
     return mod;
@@ -1195,6 +1210,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const d = () => t.dos.get(node);
     const wire = new Wire({
       node,
+      loading: () => t.loading,
       urls: t.req.urls,
       send: (m) => {
         const obj = d();
