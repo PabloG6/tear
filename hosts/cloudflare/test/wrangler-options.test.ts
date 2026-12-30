@@ -129,7 +129,115 @@ describe("cloudflare() wrangler overrides", () => {
     writeFileSync(json, '{ "main": "./worker.ts", "vars": null }');
     expect(() => loadWrangler(json)).toThrow("wrangler.json: vars can't be null");
     writeFileSync(json, '{ "main": "./worker.ts", "vars": { "A": null } }');
-    expect(loadWrangler(json).vars).toEqual({ A: null } as never);
+    expect(loadWrangler(json).vars).toEqual({ A: null });
+  });
+
+  // As Wrangler 4.176.1: a setting can be left out but not null, and only values inside vars can be null.
+  test.each([
+    [{ name: null }, "name can't be null"],
+    [{ main: null }, "main can't be null"],
+    [{ compatibility_date: null }, "compatibility_date can't be null"],
+    [{ compatibility_flags: null }, "compatibility_flags must be an array of strings"],
+    [{ compatibility_flags: [null] }, "compatibility_flags must be an array of strings"],
+    [{ durable_objects: null }, "durable_objects can't be null"],
+    [{ durable_objects: { bindings: null } }, "durable_objects.bindings can't be null"],
+    [{ durable_objects: { bindings: [null] } }, "each durable_objects binding needs name and class_name"],
+    [{ durable_objects: { bindings: [{ name: "BOX", class_name: "Box", script_name: null }] } }, "binding BOX: script_name can't be null"],
+    [{ kv_namespaces: null }, "kv_namespaces must be an array of tables"],
+    [{ kv_namespaces: [null] }, "kv_namespaces must be an array of tables"],
+    [{ kv_namespaces: [{ binding: "KV", id: null }] }, "kv_namespaces entry id can't be null"],
+    [{ d1_databases: [null] }, "d1_databases must be an array of tables"],
+    [{ d1_databases: [{ binding: "DB", database_name: null }] }, "d1_databases entry database_name can't be null"],
+    [{ services: [null] }, "services must be an array of tables"],
+    [{ r2_buckets: [null] }, "r2_buckets must be an array of tables"],
+    [{ queues: null }, "queues can't be null"],
+    [{ queues: { producers: null } }, "queues.producers must be an array of tables"],
+    [{ queues: { producers: [null] } }, "queues.producers must be an array of tables"],
+    [{ queues: { consumers: [null] } }, "queues.consumers must be an array of tables"],
+    [{ queues: { consumers: [{ queue: "jobs", max_retries: null }] } }, "queues.consumers max_retries can't be null"],
+  ])("a null setting is refused by name: %j", (setting, message) => {
+    const json = join(tempDir(), "wrangler.json");
+    writeFileSync(json, JSON.stringify({ main: "./worker.ts", ...setting }));
+    expect(() => loadWrangler(json)).toThrow(new Error(`wrangler.json: ${message}`));
+  });
+
+  test("a null main is refused even when the main option replaces it", () => {
+    const json = join(tempDir(), "wrangler.json");
+    writeFileSync(json, '{ "main": null }');
+    expect(() => loadWrangler(json, { main: "./worker.ts" })).toThrow("wrangler.json: main can't be null");
+  });
+
+  test("the same config gives the same result in TOML, JSON, and JSON with comments and Windows line endings", () => {
+    const dir = tempDir();
+    const toml = join(dir, "wrangler.toml");
+    writeFileSync(
+      toml,
+      `name = "box"
+main = "./worker.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+[vars]
+GREETING = "hi"
+LIMITS = { max = 3, names = ["a", "b"] }
+[[durable_objects.bindings]]
+name = "BOX"
+class_name = "Box"
+[[kv_namespaces]]
+binding = "KV"
+id = "kv-id"
+[[d1_databases]]
+binding = "DB"
+database_name = "db"
+database_id = "db-id"
+[[queues.producers]]
+binding = "JOBS"
+queue = "jobs"
+[[queues.consumers]]
+queue = "jobs"
+max_batch_size = 5
+max_batch_timeout = 1
+max_retries = 2
+retry_delay = 3
+dead_letter_queue = "dead"
+[[services]]
+binding = "API"
+service = "api"
+environment = "staging"
+`,
+    );
+    const config = {
+      name: "box",
+      main: "./worker.ts",
+      compatibility_date: "2026-12-01",
+      compatibility_flags: ["nodejs_compat"],
+      vars: { GREETING: "hi", LIMITS: { max: 3, names: ["a", "b"] } },
+      durable_objects: { bindings: [{ name: "BOX", class_name: "Box" }] },
+      kv_namespaces: [{ binding: "KV", id: "kv-id" }],
+      d1_databases: [{ binding: "DB", database_name: "db", database_id: "db-id" }],
+      queues: {
+        producers: [{ binding: "JOBS", queue: "jobs" }],
+        consumers: [{ queue: "jobs", max_batch_size: 5, max_batch_timeout: 1, max_retries: 2, retry_delay: 3, dead_letter_queue: "dead" }],
+      },
+      services: [{ binding: "API", service: "api", environment: "staging" }],
+    };
+    const json = join(dir, "wrangler.json");
+    writeFileSync(json, JSON.stringify(config));
+    const jsonc = join(dir, "wrangler.jsonc");
+    const text = JSON.stringify(config, null, 2).replace("{", '{\n  // a "quote\n  /* two\n  lines " */');
+    writeFileSync(jsonc, text.replaceAll("\n", "\r\n"));
+    expect(loadWrangler(json)).toEqual(loadWrangler(toml));
+    expect(loadWrangler(jsonc)).toEqual(loadWrangler(toml));
+  });
+
+  test("comment marks and commas inside a JSON string are kept, and a stray comma is an error", () => {
+    const json = join(tempDir(), "wrangler.jsonc");
+    const vars = { URL: "https://a.b//c", GLOB: "/* x */", LIST: "[1,]", QUOTE: '\\" // still text' };
+    writeFileSync(json, `{ "main": "./worker.ts", "vars": ${JSON.stringify(vars)}, // end\n }`);
+    expect(loadWrangler(json).vars).toEqual(vars);
+    for (const flags of ["[,]", '["a",,]']) {
+      writeFileSync(json, `{ "main": "./worker.ts", "compatibility_flags": ${flags} }`);
+      expect(() => loadWrangler(json)).toThrow(/^wrangler\.jsonc: /);
+    }
   });
 
   test("a relative main option resolves from the working directory", async () => {
