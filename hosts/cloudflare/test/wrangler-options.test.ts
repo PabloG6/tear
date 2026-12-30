@@ -149,6 +149,7 @@ describe("cloudflare() wrangler overrides", () => {
     [{ d1_databases: [null] }, "d1_databases must be an array of tables"],
     [{ d1_databases: [{ binding: "DB", database_name: null }] }, "d1_databases entry database_name can't be null"],
     [{ services: [null] }, "services must be an array of tables"],
+    [{ workflows: [null] }, "workflows must be an array of tables"],
     [{ r2_buckets: [null] }, "r2_buckets must be an array of tables"],
     [{ queues: null }, "queues can't be null"],
     [{ queues: { producers: null } }, "queues.producers must be an array of tables"],
@@ -203,6 +204,10 @@ dead_letter_queue = "dead"
 binding = "API"
 service = "api"
 environment = "staging"
+[[workflows]]
+binding = "SIGNUP"
+name = "signup"
+class_name = "Signup"
 `,
     );
     const config = {
@@ -219,6 +224,7 @@ environment = "staging"
         consumers: [{ queue: "jobs", max_batch_size: 5, max_batch_timeout: 1, max_retries: 2, retry_delay: 3, dead_letter_queue: "dead" }],
       },
       services: [{ binding: "API", service: "api", environment: "staging" }],
+      workflows: [{ binding: "SIGNUP", name: "signup", class_name: "Signup" }],
     };
     const json = join(dir, "wrangler.json");
     writeFileSync(json, JSON.stringify(config));
@@ -390,6 +396,15 @@ describe("cloudflare() duplicate binding names", () => {
       opts: (_dir, toml) => ({ wrangler: toml, bindings: [{ name: "API", className: "Box" }] }),
       duplicate: "API",
     },
+    {
+      name: "a bindings option colliding with a Workflow in wrangler.toml",
+      toml: (dir) => {
+        writeBoxWorker(join(dir, "worker.ts"));
+        return 'main = "./worker.ts"\n[[workflows]]\nbinding = "SIGNUP"\n';
+      },
+      opts: (_dir, toml) => ({ wrangler: toml, bindings: [{ name: "SIGNUP", className: "Box" }] }),
+      duplicate: "SIGNUP",
+    },
   ];
 
   for (const c of cases) {
@@ -413,6 +428,7 @@ describe("cloudflare() duplicate binding names", () => {
       { name: "DB", body: '[[d1_databases]]\nbinding = "DB"\n[[d1_databases]]\nbinding = "DB"\n' },
       { name: "JOBS", body: '[[queues.producers]]\nbinding = "JOBS"\nqueue = "jobs"\n[[queues.producers]]\nbinding = "JOBS"\nqueue = "jobs"\n' },
       { name: "API", body: '[[services]]\nbinding = "API"\nservice = "payments"\n[[services]]\nbinding = "API"\nservice = "payments"\n' },
+      { name: "SIGNUP", body: '[[workflows]]\nbinding = "SIGNUP"\n[[workflows]]\nbinding = "SIGNUP"\n' },
     ];
     for (const { body, name } of sections) {
       expect(() => wranglerConfig(parseToml(`main = "w.ts"\n${body}`), "/")).toThrow(`binding ${name} is declared twice`);

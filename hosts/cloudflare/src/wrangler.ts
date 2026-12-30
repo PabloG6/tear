@@ -237,7 +237,7 @@ export interface QueueConsumer {
   readonly retryDelay: number;
 }
 
-/** `[[services]]`: `env[binding]` is a service binding forwarding `fetch()` to `service`. */
+/** `[[services]]`: `env[binding]` is a service binding forwarding `fetch()` to `service`. Its methods can't be called yet. */
 export interface ServiceBinding {
   readonly binding: string;
   readonly service: string;
@@ -255,6 +255,8 @@ export interface WranglerConfig {
   readonly queueProducers: readonly QueueProducer[];
   readonly queueConsumers: readonly QueueConsumer[];
   readonly services: readonly ServiceBinding[];
+  /** The names of the Workflow bindings, which can't be used yet. */
+  readonly workflows: readonly string[];
   readonly compatibilityDate: string | null;
   readonly compatibilityFlags: readonly string[];
 }
@@ -371,6 +373,7 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     service: str(t, "service", "services entry"),
     environment: optStr(t, "environment", "services entry"),
   }));
+  const workflows = tables(toml["workflows"], "workflows").map((t) => str(t, "binding", "workflows entry"));
   const rawFlags = toml["compatibility_flags"];
   const compatibilityFlags: string[] = [];
   if (rawFlags !== undefined) {
@@ -385,6 +388,7 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     ...d1Databases.map((b) => b.binding),
     ...queueProducers.map((b) => b.binding),
     ...services.map((b) => b.binding),
+    ...workflows,
   ];
   const dup = duplicateBindingName(names);
   if (dup !== null) throw new TomlError(`binding ${dup} is declared twice`, 1);
@@ -398,6 +402,7 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     queueProducers,
     queueConsumers,
     services,
+    workflows,
     compatibilityDate: optStr(toml, "compatibility_date"),
     compatibilityFlags,
   };

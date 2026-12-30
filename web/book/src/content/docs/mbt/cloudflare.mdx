@@ -13,7 +13,7 @@ import { Aside, FileTree } from '@astrojs/starlight/components';
 - Your app is a Worker in front of Durable Objects, and the bugs you fear are about **order**: two requests interleaving across an outbound `fetch`, an alarm firing against a request, a queue redelivering a message, a KV read seeing an old value.
 - You want those tests to run natively in milliseconds per step, not against a deployed Worker.
 
-**When not to:** a Worker with no state and no fan-out is a single HTTP service: test it as one node. The emulation covers the bindings below; anything else your Worker uses (R2, service bindings, Workers AI) isn't emulated yet.
+**When not to:** a Worker with no state and no fan-out is a single HTTP service: test it as one node. The emulation covers the bindings below; anything else your Worker uses (R2, Workers AI) isn't emulated yet.
 </Aside>
 
 ## The seat-booking example
@@ -185,6 +185,8 @@ Work passed to `ctx.waitUntil` runs to completion after the Worker responded. Ot
 | D1 (`d1_databases`) | `prepare`/`bind`/`all`/`first`/`run`/`raw`, `batch` (rolled back as a whole on an error), `exec`, over `bun:sqlite`, with Miniflare's result shapes and errors (`D1_ERROR: <message>: SQLITE_<CODE>`). Foreign keys are enforced as D1 enforces them (`PRAGMA foreign_keys = on`; `defer_foreign_keys` can postpone checks to the end of a batch). Under Ring 1 (`libtear_det`), D1 and Durable Object SQLite connections load `sqlite3_tearsqlite_init` with zero SQL rewriting: `CURRENT_TIMESTAMP`, `datetime('now')`, `unixepoch()` and `DEFAULT CURRENT_TIMESTAMP` DDL defaults read Ring 1's virtual clock `T` natively, and `random()` / `randomblob(n)` read `TEAR_SHM`'s active per-node RNG slot. Each call is the node's I/O: it completes on a later settle round and leaves a Durable Object's gate open, as a network call does |
 | Queues (`queues.producers`, `queues.consumers`) | `send` and `sendBatch` are `enqueue` messages to the consuming Worker, whose `queue(batch, env, ctx)` gets one `enqueue` as a batch. A retried message (`msg.retry()`, `batch.retryAll()`, or a throwing handler) comes back with `attempts + 1`, up to `max_retries`; redelivery of an acknowledged batch is the `redeliver` action |
 | Outbound `fetch` | A `request` to a peer or fake service; a `data:` URL is read locally, outside the switch; a `blob:` URL rejects with workerd's `TypeError: Fetch API cannot load: <url>`; anything else fails as `unhooked-traffic` |
+| Service bindings (`services`) | `fetch()` is a `request` to the peer or fake service named `service`, whatever the `entrypoint`. Its other methods aren't supported yet: calling one (`env.API.getUser()`) fails the trial, unless the `env` option gives a fake binding with the same name |
+| Workflows (`workflows`) | Not supported yet. A Worker that defines a Workflow class can't load, because it imports `cloudflare:workers`. For a Workflow in another Worker (`script_name`), using one (`env.SIGNUP.create()`) fails the trial, unless the `env` option gives a fake binding with the same name |
 | `vars` | Plain `env` entries |
 
 `request.cf` is present on a `Request` a node received on its inbound connection (with deterministic `colo: "SJC"` and the other default properties), and follows that same `Request` when a Worker forwards it to a Durable Object stub. A `Request` the app builds itself, such as with `new Request(...)` or `stub.fetch(url, { method, ... })`, has `cf` null.

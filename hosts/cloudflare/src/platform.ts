@@ -77,6 +77,7 @@ import {
 import { deserializeStructured, serializeStructured } from "./codec.ts";
 import { D1Store } from "./d1.ts";
 import { type BindingContext, KvStore } from "./kv.ts";
+import { partialBinding } from "./partial.ts";
 import { type Envelope, makeBatch, producer } from "./queues.ts";
 import { encodeStructured } from "./codec.ts";
 import { ShmSlots } from "./shm.ts";
@@ -509,6 +510,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       ...(fromFile?.d1Databases ?? []).map((b) => b.binding),
       ...(fromFile?.queueProducers ?? []).map((b) => b.binding),
       ...(fromFile?.services ?? []).map((b) => b.binding),
+      ...(fromFile?.workflows ?? []),
     ]);
     if (dup !== null) throw new SystemFailure("defect", `binding ${dup} is declared twice`);
     return {
@@ -521,6 +523,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       queueProducers: fromFile?.queueProducers ?? [],
       queueConsumers: fromFile?.queueConsumers ?? [],
       services: fromFile?.services ?? [],
+      workflows: fromFile?.workflows ?? [],
       compatibilityDate: fromFile?.compatibilityDate ?? null,
       compatibilityFlags: fromFile?.compatibilityFlags ?? [],
     };
@@ -1235,7 +1238,22 @@ export class CloudflarePlatform implements PlatformAdapter {
   /** The env a Worker or object sees: namespaces, KV, D1, queues, vars, extras. */
   private makeEnv(t: Trial, node: string, wire: () => Wire): Record<string, unknown> {
     const cfg = this.wrangler;
-    const env: Record<string, unknown> = { ...cfg.vars, ...t.extraEnv };
+    // A failure of the trial as well as an error, so the reason is shown even when the app catches it.
+    const unsupported = (what: string) => (use: string): never => {
+      const message = `tear doesn't support ${what} (${use}) yet`;
+      t.worker.failures.push(new SystemFailure("defect", message));
+      throw new Error(message);
+    };
+    const env: Record<string, unknown> = { ...cfg.vars };
+    for (const binding of cfg.workflows) env[binding] = partialBinding(binding, {}, unsupported("Workflows"));
+    for (const s of cfg.services) {
+      const supported = {
+        fetch: (input: string | URL | Request, init?: RequestInit) => wire().request(s.service, input, init),
+      };
+      env[s.binding] = partialBinding(s.binding, supported, unsupported("a service binding's methods"));
+    }
+    // After those two, so a test can give a fake one that has what tear doesn't.
+    Object.assign(env, t.extraEnv);
     for (const b of cfg.durableObjects) env[b.name] = this.namespace(t, b.className, wire);
     const ctx = this.bindingContext(t, node);
     for (const [binding, store] of t.kv) env[binding] = store.namespace(ctx);
@@ -1246,11 +1264,6 @@ export class CloudflarePlatform implements PlatformAdapter {
         newId: () => hex(this.nextUnique(t)) + hex(this.nextUnique(t)),
         enqueue: (queue, envelopes, delaySeconds) => this.enqueue(t, node, queue, envelopes, delaySeconds),
       });
-    }
-    for (const s of cfg.services) {
-      env[s.binding] = {
-        fetch: (input: string | URL | Request, init?: RequestInit) => wire().request(s.service, input, init),
-      };
     }
     return env;
   }
