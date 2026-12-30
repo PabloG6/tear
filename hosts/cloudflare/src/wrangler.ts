@@ -388,11 +388,17 @@ export function wranglerConfig(toml: TomlTable, dir: string, options: WranglerOp
   };
 }
 
-/** Parses a JSON config, comments allowed. A setting that is `null` counts as not set. */
+/** The top-level settings wranglerConfig reads. */
+const SETTINGS = ["name", "main", "compatibility_date", "compatibility_flags", "vars", "durable_objects", "kv_namespaces", "d1_databases", "r2_buckets", "queues", "services"];
+
+/** Parses a JSON config, comments allowed. Unlike TOML, JSON has `null`, which Wrangler refuses for these settings too. */
 function parseJsonConfig(text: string): TomlTable {
-  const config: unknown = Bun.JSONC.parse(text);
+  const config = Bun.JSONC.parse(text) as TomlTable | null;
   if (typeof config !== "object" || config === null || Array.isArray(config)) throw new Error("must be an object");
-  return Object.fromEntries(Object.entries(config).filter(([, value]) => value !== null));
+  for (const setting of SETTINGS) {
+    if (config[setting] === null) throw new Error(`${setting} can't be null`);
+  }
+  return config;
 }
 
 /** Loads `wrangler.toml`, `wrangler.jsonc` or `wrangler.json` from `path`; `options.main` supplies or overrides its `main`. */

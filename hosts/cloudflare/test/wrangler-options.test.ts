@@ -126,8 +126,10 @@ describe("cloudflare() wrangler overrides", () => {
     expect(() => loadWrangler(json)).toThrow(/^wrangler\.json: /);
     writeFileSync(json, "[]");
     expect(() => loadWrangler(json)).toThrow("wrangler.json: must be an object");
-    writeFileSync(json, '{ "main": "./worker.ts", "vars": null, "queues": null, "durable_objects": null }');
-    expect(loadWrangler(json)).toMatchObject({ vars: {}, queueProducers: [], durableObjects: [] });
+    writeFileSync(json, '{ "main": "./worker.ts", "vars": null }');
+    expect(() => loadWrangler(json)).toThrow("wrangler.json: vars can't be null");
+    writeFileSync(json, '{ "main": "./worker.ts", "vars": { "A": null } }');
+    expect(loadWrangler(json).vars).toEqual({ A: null } as never);
   });
 
   test("a relative main option resolves from the working directory", async () => {
