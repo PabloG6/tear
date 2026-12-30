@@ -72,7 +72,7 @@ A process host starts one process per host, imports the test file there and serv
 | `js({ main, start?, env?, act?, observe?, spawn?, … })` | Plain Bun or Node apps: `fetch` and `Bun.serve` through the switch, one node. |
 | `effectHost({ layer, act, observe, env?, … })` | Effect apps, on tear's runtime and scheduler. |
 | `browser({ build, act, observe, … })` | A page in headless Chromium, one node. |
-| `cloudflare({ wrangler, durableObjects?, … })` | A Worker and its Durable Objects from `wrangler.toml`. |
+| `cloudflare({ wrangler, durableObjects?, … })` | A Worker and its Durable Objects from `wrangler.toml` or `wrangler.jsonc`. |
 
 Their options are in [Adapters](/tear-docs/mbt/adapters/), [Browser apps](/tear-docs/mbt/browser/) and [Cloudflare](/tear-docs/mbt/cloudflare/). In a test they are values in `hosts`:
 

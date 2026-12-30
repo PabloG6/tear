@@ -1,6 +1,6 @@
 /**
  * `cloudflare()` (plan §14.5): a Worker and its Durable Objects emulated in Bun, from
- * `wrangler.toml`, with KV, D1, Queues and hibernating WebSockets.
+ * its wrangler config, with KV, D1, Queues and hibernating WebSockets.
  *
  * - **Nodes.** The Worker is the static node `worker`. A Durable Object is the dynamic node
  *   `do:<Class>/<name>`, created the first time a namespace's `get(id)` makes its stub (reported
@@ -182,7 +182,7 @@ export type WorkerAction =
   | { readonly kind: "scheduled"; readonly cron?: string; readonly scheduledTime?: number };
 
 export interface CloudflareOptions {
-  /** `wrangler.toml`: `main` (relative to the file), bindings and `vars`; a string path resolves from the working directory. */
+  /** `wrangler.toml`, `wrangler.jsonc` or `wrangler.json`: `main` (relative to the file), bindings and `vars`; a string path resolves from the working directory. */
   readonly wrangler?: string | URL;
   /** The Worker's module, instead of (or overriding) `wrangler`'s `main`. A string path resolves from the working directory; must be non-empty. */
   readonly main?: string | URL;
@@ -466,7 +466,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     return [{ name: this.workerNode }];
   }
 
-  /** The Worker's `main` and bindings, from `wrangler.toml` and the options. */
+  /** The Worker's `main` and bindings, from the wrangler config and the options. */
   get wrangler(): WranglerConfig {
     if (this.config !== null) return this.config;
     if (this.configFailure !== null) throw this.configFailure.error;
@@ -501,7 +501,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const main = this.mainOption();
     const fromFile = this.opts.wrangler === undefined ? null : loadWrangler(path(this.opts.wrangler), main === undefined ? undefined : { main });
     const resolvedMain = main ?? fromFile?.main;
-    if (resolvedMain === undefined) throw new SystemFailure("defect", "cloudflare() needs wrangler (a wrangler.toml) or main");
+    if (resolvedMain === undefined) throw new SystemFailure("defect", "cloudflare() needs wrangler (a wrangler.toml, wrangler.jsonc or wrangler.json) or main");
     const durableObjects = [...(fromFile?.durableObjects ?? []), ...(this.opts.bindings ?? [])];
     const dup = duplicateBindingName([
       ...durableObjects.map((b) => b.name),

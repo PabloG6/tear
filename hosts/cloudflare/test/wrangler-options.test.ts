@@ -90,6 +90,46 @@ describe("cloudflare() wrangler overrides", () => {
     expect(rig.response(conn)).toEqual({ status: 200, text: "from-main" });
   });
 
+  test("wrangler.jsonc and wrangler.json are read like wrangler.toml, with comments and trailing commas", async () => {
+    const dir = tempDir();
+    writeBoxWorker(join(dir, "worker.ts"));
+    const jsonc = join(dir, "wrangler.jsonc");
+    writeFileSync(
+      jsonc,
+      `{
+        // The Worker's entry module.
+        "name": "box", "main": "./worker.ts",
+        "vars": { "GREETING": "hi // there" }, /* one object */
+        "durable_objects": { "bindings": [{ "name": "BOX", "class_name": "Box" }] },
+        "queues": { "consumers": [{ "queue": "jobs", "max_retries": 2 }], },
+      }`,
+    );
+    expect(loadWrangler(jsonc)).toMatchObject({
+      name: "box",
+      main: join(dir, "worker.ts"),
+      vars: { GREETING: "hi // there" },
+      durableObjects: [{ name: "BOX", className: "Box" }],
+      queueConsumers: [{ queue: "jobs", maxRetries: 2, maxBatchSize: 10 }],
+    });
+    const rig = rigFor({ wrangler: jsonc });
+    await rig.open();
+    const conn = rig.send("/", "GET");
+    await rig.run();
+    expect(rig.response(conn)).toEqual({ status: 200, text: "ok" });
+
+    const json = join(dir, "wrangler.json");
+    writeFileSync(json, '{ "main": "./worker.ts" }');
+    expect(loadWrangler(json).main).toBe(join(dir, "worker.ts"));
+    writeFileSync(json, '{ "name": "box" }');
+    expect(() => loadWrangler(json)).toThrow(/^wrangler\.json: needs main/);
+    writeFileSync(json, '{ "main": ');
+    expect(() => loadWrangler(json)).toThrow(/^wrangler\.json: /);
+    writeFileSync(json, "[]");
+    expect(() => loadWrangler(json)).toThrow("wrangler.json: must be an object");
+    writeFileSync(json, '{ "main": "./worker.ts", "vars": null, "queues": null, "durable_objects": null }');
+    expect(loadWrangler(json)).toMatchObject({ vars: {}, queueProducers: [], durableObjects: [] });
+  });
+
   test("a relative main option resolves from the working directory", async () => {
     const dir = tempDir();
     const toml = join(dir, "no-main.toml");

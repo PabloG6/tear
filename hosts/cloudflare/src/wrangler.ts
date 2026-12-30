@@ -1,10 +1,11 @@
 /**
- * `wrangler.toml`, as much as the `cloudflare()` platform reads: the Worker's `main`, its
- * Durable Object, KV, D1 and Queue bindings, and its `vars`. A small TOML parser (tables, arrays of tables, inline
+ * The wrangler config (`wrangler.toml`, `wrangler.jsonc` or `wrangler.json`), as much as the
+ * `cloudflare()` platform reads: the Worker's `main`, its Durable Object, KV, D1 and Queue
+ * bindings, and its `vars`. A small TOML parser (tables, arrays of tables, inline
  * tables, arrays, strings, numbers, booleans, comments), so the adapter needs no dependency.
  */
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 
 export type TomlValue = string | number | boolean | TomlValue[] | { [key: string]: TomlValue };
 export type TomlTable = { [key: string]: TomlValue };
@@ -387,7 +388,24 @@ export function wranglerConfig(toml: TomlTable, dir: string, options: WranglerOp
   };
 }
 
-/** Loads `wrangler.toml` from `path`; `options.main` supplies or overrides its `main`. */
+/** Parses a JSON config, comments allowed. A setting that is `null` counts as not set. */
+function parseJsonConfig(text: string): TomlTable {
+  const config: unknown = Bun.JSONC.parse(text);
+  if (typeof config !== "object" || config === null || Array.isArray(config)) throw new Error("must be an object");
+  return Object.fromEntries(Object.entries(config).filter(([, value]) => value !== null));
+}
+
+/** Loads `wrangler.toml`, `wrangler.jsonc` or `wrangler.json` from `path`; `options.main` supplies or overrides its `main`. */
 export function loadWrangler(path: string, options?: WranglerOptions): WranglerConfig {
-  return wranglerConfig(parseToml(readFileSync(path, "utf8")), dirname(resolve(path)), options);
+  const text = readFileSync(path, "utf8");
+  const dir = dirname(resolve(path));
+  const isJson = /\.jsonc?$/i.test(path);
+  if (!isJson) return wranglerConfig(parseToml(text), dir, options);
+  try {
+    return wranglerConfig(parseJsonConfig(text), dir, options);
+  } catch (err) {
+    // wranglerConfig's errors name wrangler.toml and a line; name this file instead.
+    const message = (err as Error).message.replace(/^wrangler\.toml line \d+: /, "");
+    throw new Error(`${basename(path)}: ${message}`);
+  }
 }
