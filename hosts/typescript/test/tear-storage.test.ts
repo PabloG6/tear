@@ -60,6 +60,7 @@ test("tear's hosts and runners make their async context with tearStorage(), each
   expect(scanned).toBeGreaterThan(50);
   expect(importers).toEqual(["hosts/typescript/src/builtins/async-boundary.ts"]);
   expect(names.sort()).toEqual([
+    '"@anomaly/tear-cloudflare", "running"',
     '"@anomaly/tear-cloudflare", "transaction"',
     '"DbGates.task"',
     '"dst.withSchedule"',
