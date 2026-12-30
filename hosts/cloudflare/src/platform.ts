@@ -2176,6 +2176,8 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (t.cutAsked || t.inflight > 0 || t.waitUntil.size > 0 || t.worker.serving > 0) return false;
     const background = t.worker.waiting > 0 || t.worker.streaming > 0 || t.runtime.quiet(this.workerNode).nextTimerNs !== null;
     if (!background) return false;
+    // A turn that already failed has nothing to choose, and a cut would lose the failure.
+    this.raiseFailures(t);
     t.cutAsked = true;
     const keep = String(t.workerNextId++);
     const cut = String(t.workerNextId++);

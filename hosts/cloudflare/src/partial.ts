@@ -8,7 +8,8 @@ export function partialBinding(name: string, supported: object, refuse: (use: st
     new Proxy(() => {}, {
       apply: () => refuse(`${path}()`),
       get: (target, key) => {
-        if (typeof key === "symbol") return Reflect.get(target, key);
+        // What JavaScript itself reads to print or compare it.
+        if (typeof key === "symbol" || key in Object.prototype || key === "toJSON") return Reflect.get(target, key);
         return key === "then" ? () => refuse(path) : member(`${path}.${key}`);
       },
     });

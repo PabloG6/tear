@@ -63,6 +63,8 @@ for (const [use, message] of [
   ['env.PAYMENTS.getUser("ann")', service("env.PAYMENTS.getUser()")],
   ['env.API.users.get("ann")', service("env.API.users.get()")],
   ["env.API.name", service("env.API.name")],
+  // A function has a `name` of its own, but here it's the service's.
+  ["env.API.users.name", service("env.API.users.name")],
 ] as const) {
   test.each(["/", "/object"])(`${use} fails the trial, even though the app catches the error (%s)`, async (path) => {
     expect(await answer(await open(use), path)).toContain(message);
@@ -78,6 +80,29 @@ test.each([
   ["typeof String(env.API)", "string"],
 ])("only looking at a binding works, as workerd: %s", async (use, expected) => {
   expect(await answer(await open(use), "/")).toBe(expected);
+});
+
+for (const method of ["env.API.getUser", "env.SIGNUP.create"]) {
+  test.each([
+    `typeof String(${method})`,
+    `typeof \`\${${method}}\``,
+    `typeof (${method} + "")`,
+    `(JSON.stringify(${method}), "string")`,
+    `JSON.stringify({ method: ${method} }) === "{}" && "string"`,
+    `typeof ${method}.hasOwnProperty("x") === "boolean" && "string"`,
+  ])("printing a method without calling it works, as workerd: %s", async (use) => {
+    expect(await answer(await open(use), "/")).toBe("string");
+  });
+}
+
+test("a use the app catches fails the trial, whether or not the platform would cut the work it left running", async () => {
+  for (let seed = 1n; seed <= 10n; seed++) {
+    const rig = await open("(setTimeout(() => {}, 1000), env.SIGNUP.create())");
+    rig.send("/", "GET");
+    const turn = await rig.next({ strategy: "random", seed });
+    expect(turn).toMatchObject({ ok: false, error: { message: expect.stringContaining(workflows("env.SIGNUP.create()")) } });
+    expect(turn.decisions.platform.decisions).toEqual([]);
+  }
 });
 
 test("a service binding with an entrypoint still sends its fetch to the service", async () => {
