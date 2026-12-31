@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { types } from "node:util";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { forgetAppModules, loadedModules } from "../system/app-modules.ts";
 import { type ActOutcome, type PlatformAdapter, type Ran, type RuntimeAdapter, SystemFailure, type VirtualClock } from "../system/contract.ts";
 import { libuvErrno } from "../system/errno.ts";
 import { importApp } from "../system/preload.ts";
@@ -267,20 +268,6 @@ function mainPath(main: string | URL): string {
   return main instanceof URL || main.startsWith("file:") ? fileURLToPath(main) : isAbsolute(main) ? main : resolve(main);
 }
 
-/**
- * Bun's module registry: in Bun it holds ESM modules as well as CommonJS ones, by path, so
- * deleting an entry makes the next import evaluate that module afresh.
- */
-const moduleCache = createRequire(import.meta.url).cache as Record<string, unknown>;
-
-/** tear's own sources: never reset with the app (their state is per process by design). */
-const HOST_SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-
-/** Whether a module loaded during a trial belongs to the app, and is reset with it. */
-function appModule(path: string): boolean {
-  return !path.endsWith(".node") && !path.includes("/node_modules/") && !path.startsWith(HOST_SRC);
-}
-
 export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> implements PlatformAdapter, InterceptTarget {
   readonly runtime: RuntimeAdapter;
   private node: string | null;
@@ -486,7 +473,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const { main, start } = this.options;
     if (main === undefined && start === undefined) throw new Error("js() needs main or start");
     const trial = this.trial;
-    this.moduleBaseline = new Set(Object.keys(moduleCache));
+    this.moduleBaseline = loadedModules();
     const loader = nodeLoader();
     if (loader !== undefined) {
       // Node: app modules first resolved from here on load afresh, unless the host keeps them.
@@ -815,7 +802,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const baseline = this.moduleBaseline;
     this.moduleBaseline = null;
     if (baseline === null || this.options.keepModules === true) return;
-    for (const key of Object.keys(moduleCache)) if (!baseline.has(key) && appModule(key)) delete moduleCache[key];
+    forgetAppModules(baseline);
   }
 
   // -------------------------------------------------------------------------------------------

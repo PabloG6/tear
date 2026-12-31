@@ -70,6 +70,8 @@ import {
   type VirtualClock,
   type WireMessage,
   emptyLog,
+  forgetAppModules,
+  loadedModules,
   raw,
   rawMacrotask,
   serveSystem,
@@ -322,6 +324,8 @@ interface Trial {
   readonly wires: Map<string, Wire>;
   extraEnv: Record<string, unknown>;
   readonly no: number;
+  /** The modules that were loaded before it. */
+  readonly loadedBefore: Set<string>;
   /** One copy of the Worker's module per isolate (`worker`, or a Durable Object class). */
   readonly isolates: Map<string, Record<string, unknown>>;
   /** Each class's `env`, shared by its objects as their module is. */
@@ -585,6 +589,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       wires,
       extraEnv: {},
       no: ++trials,
+      loadedBefore: loadedModules(),
       isolates: new Map(),
       isolateEnvs: new Map(),
       isolateGen: new Map(),
@@ -1094,6 +1099,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     t.shm?.close();
     uninstallPlatformGlobals();
     (t.runtime as { uninstall?: () => void }).uninstall?.();
+    forgetAppModules(t.loadedBefore);
   }
 
   drainOut(): Message[] {
