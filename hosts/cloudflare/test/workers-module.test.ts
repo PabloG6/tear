@@ -4,9 +4,9 @@
  * "as workerd" were recorded from workerd 1.20261216.1.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { builtins } from "@tear/host/builtins";
 import { effect } from "@tear/host/effect";
 import { type CloudflareOptions, cloudflare } from "../src/index.ts";
@@ -29,12 +29,15 @@ const CONFIG = {
   kv_namespaces: [{ binding: "KV", id: "kv" }],
 };
 
-/** A host for a Worker with this source, on a wrangler config of `CONFIG` and `more`. */
-function rigFor(source: string, more: object = {}, runtime: CloudflareOptions["runtime"] = effect({ patchBuiltins: true })): Rig {
+/** A host for a Worker with this source and other `files`, on a wrangler config of `CONFIG` and `more`. */
+function rigFor(source: string, more: object = {}, runtime: CloudflareOptions["runtime"] = effect({ patchBuiltins: true }), files: Record<string, string> = {}): Rig {
   const dir = mkdtempSync(join(tmpdir(), "tear-cf-workers-module-"));
   dirs.push(dir);
   writeFileSync(join(dir, "wrangler.json"), JSON.stringify({ ...CONFIG, ...more }));
-  writeFileSync(join(dir, "worker.js"), source);
+  for (const [name, text] of Object.entries({ "worker.js": source, ...files })) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
   const rig = new Rig(cloudflare({ wrangler: join(dir, "wrangler.json"), runtime, env: ({ urls }) => ({ PAYMENTS_URL: urls["payments"] }) }));
   rigs.push(rig);
   return rig;
@@ -42,7 +45,11 @@ function rigFor(source: string, more: object = {}, runtime: CloudflareOptions["r
 
 async function get(rig: Rig, path: string): Promise<string> {
   const c = rig.send(path, "GET");
-  for (const r of await rig.run()) if (!r.ok) throw new Error(r.error.message);
+  // A handler's `import()` reads files, which takes real time the host can't see: settle until it's done.
+  for (let i = 0; rig.response(c) === null && i < 1000; i++) {
+    for (const r of await rig.run()) if (!r.ok) throw new Error(r.error.message);
+    for (const node of new Set(["worker", ...rig.nodes])) await rig.settle(node);
+  }
   return rig.response(c)!.text;
 }
 
@@ -80,6 +87,23 @@ describe("DurableObject", () => {
       await rig.evict("do:Room/lobby");
       expect(await get(rig, "/lobby/join")).toBe('["hello","lobby",2]');
       expect(await get(rig, "/attic/join")).toBe('["hello","attic",1]');
+    });
+  }
+
+  for (const [what, change] of [
+    ["patched it", "DurableObject.prototype.patched = 1; DurableObject.also = 2; delete DurableObject.prototype.constructor; Object.setPrototypeOf(WorkerEntrypoint, null);"],
+    ["closed it to new properties", "Object.preventExtensions(DurableObject.prototype); Object.preventExtensions(WorkerEntrypoint);"],
+    ["froze it", "DurableObject.prototype.patched = 1; DurableObject.also = 2; Object.freeze(DurableObject.prototype); Object.freeze(WorkerEntrypoint);"],
+  ]) {
+    test(`is as new in the next trial after an app ${what}`, async () => {
+      const look = `[DurableObject.prototype.patched, DurableObject.also, Object.hasOwn(DurableObject.prototype, "constructor"), Object.isExtensible(DurableObject.prototype), Object.isExtensible(WorkerEntrypoint), Object.getPrototypeOf(WorkerEntrypoint) === Function.prototype]`;
+      const rig = rigFor(`import { WorkerEntrypoint } from "cloudflare:workers"; ${worker("", `change: () => { ${change} return "ok"; }, look: () => ${look}`)}`);
+      for (let trial = 0; trial < 3; trial++) {
+        await rig.open();
+        expect(await get(rig, "/look")).toBe("[null,null,true,true,true,true]");
+        await get(rig, "/change");
+        await rig.close();
+      }
     });
   }
 
@@ -123,6 +147,148 @@ describe("DurableObject", () => {
   });
 });
 
+describe("the app's other files", () => {
+  test("extend the same DurableObject as the Worker's file, in every isolate and after a reset", async () => {
+    const rig = rigFor(
+      `import { DurableObject, env } from "cloudflare:workers";
+      import { Base, greeting } from "./base.js";
+      export class Room extends Base { check() { return [this instanceof DurableObject, this.env.GREETING, greeting(), env.GREETING]; } }
+      export default { fetch: async (request, handlerEnv) => Response.json(new URL(request.url).pathname === "/room" ? await handlerEnv.ROOM.getByName("a").check() : [Base.prototype instanceof DurableObject, greeting(), env.GREETING]) };`,
+      {},
+      builtins(),
+      { "base.js": 'import { DurableObject, env } from "cloudflare:workers"; export class Base extends DurableObject {} export const greeting = () => env.GREETING;' },
+    );
+    for (let trial = 0; trial < 2; trial++) {
+      await rig.open();
+      for (let i = 0; i < 2; i++) {
+        expect(await get(rig, "/")).toBe('[true,"hello","hello"]');
+        expect(await get(rig, "/room")).toBe('[true,"hello","hello","hello"]');
+        for (const isolate of ["Room", "worker"]) await rig.act("worker", { kind: "reset-isolate", isolate });
+      }
+      await rig.close();
+    }
+  });
+
+  for (const [what, change] of [
+    ["nothing", ""],
+    ["patches", "DurableObject.prototype.patched = 1; Object.setPrototypeOf(env, { leaked: 1 });"],
+    ["properties that can't be deleted", 'Object.defineProperty(DurableObject.prototype, "patched", { value: 1 });'],
+    ["frozen classes and env", "Object.freeze(DurableObject.prototype); Object.freeze(WorkerEntrypoint); Object.preventExtensions(env);"],
+  ]) {
+    test(`can come from a package, which is loaded again for the next trial, after ${what}`, async () => {
+      const rig = rigFor(
+        `import { DurableObject, WorkerEntrypoint, env } from "cloudflare:workers";
+        import { Server, count, look, isEntrypoint } from "server";
+        class Api extends WorkerEntrypoint {}
+        export class Room extends Server { check() { return [this instanceof DurableObject, this.hello()]; } }
+        export default { fetch: async (request, handlerEnv) => {
+          const seen = [await count(), await count(), await handlerEnv.ROOM.getByName("a").check(), isEntrypoint(Api), look()];
+          ${change}
+          return Response.json(seen);
+        } };`,
+        {},
+        builtins(),
+        {
+          "node_modules/server/package.json": '{ "name": "server", "main": "index.js", "type": "module" }',
+          "node_modules/server/index.js": `import { DurableObject, WorkerEntrypoint, env } from "cloudflare:workers";
+            DurableObject.prototype.hello = () => "hello";
+            export class Server extends DurableObject {}
+            export const isEntrypoint = (cls) => cls.prototype instanceof WorkerEntrypoint;
+            export const look = () => [Object.keys(env).includes("KV"), Object.getPrototypeOf(env) === Object.prototype, DurableObject.prototype.patched ?? null, Object.isFrozen(DurableObject.prototype)];
+            export const count = async () => { await env.KV.put("n", String(Number(await env.KV.get("n")) + 1)); return env.KV.get("n"); };`,
+        },
+      );
+      for (let trial = 0; trial < 3; trial++) {
+        await rig.open();
+        expect(await get(rig, "/")).toBe('["1","2",[true,"hello"],true,[true,true,null,false]]');
+        await rig.close();
+      }
+    });
+  }
+
+  test("can leave importing it to a package, which is still loaded again for the next trial", async () => {
+    const rig = rigFor(
+      `import { Server, count } from "server";
+      export class Room extends Server { hi() { return "hi"; } }
+      export default { fetch: async (request, env) => Response.json([await env.ROOM.getByName("a").hi(), await count(), await count()]) };`,
+      {},
+      builtins(),
+      {
+        "node_modules/server/package.json": '{ "name": "server", "main": "index.js", "type": "module" }',
+        "node_modules/server/index.js": `import { DurableObject, env } from "cloudflare:workers";
+          let n = 0;
+          export class Server extends DurableObject {}
+          export const count = async () => { await env.KV.put("n", "1"); return ++n; };`,
+      },
+    );
+    for (let trial = 0; trial < 3; trial++) {
+      await rig.open();
+      expect(await get(rig, "/")).toBe('["hi",1,2]');
+      await rig.close();
+    }
+  });
+
+  test("can come from a package that an earlier trial loaded, in a file it loads late", async () => {
+    const rig = rigFor(
+      `import { DurableObject } from "cloudflare:workers";
+      import { load } from "server";
+      export class Room {}
+      export default { fetch: async (request, env) => {
+        if (request.url.endsWith("/skip")) return new Response("skipped");
+        await env.KV.put("n", "1");
+        const late = await load();
+        return Response.json([await late.env.KV.get("n"), late.DurableObject === DurableObject]);
+      } };`,
+      {},
+      builtins(),
+      {
+        "node_modules/server/package.json": '{ "name": "server", "main": "index.js", "type": "module" }',
+        "node_modules/server/index.js": 'let late; export const load = () => (late ??= import("./late.js"));',
+        "node_modules/server/late.js": 'export * from "cloudflare:workers";',
+      },
+    );
+    for (const [path, answer] of [["/skip", "skipped"], ["/use", '["1",true]'], ["/use", '["1",true]']] as const) {
+      await rig.open();
+      expect(await get(rig, path)).toBe(answer);
+      await rig.close();
+    }
+  });
+
+  test("leave a package that doesn't import it loaded", async () => {
+    const rig = rigFor(
+      `import "./own.js"; import { times } from "counter"; ${worker("", "times: () => times()")}`,
+      {},
+      builtins(),
+      {
+        "own.js": 'import { env } from "cloudflare:workers"; export const kv = env.KV;',
+        "node_modules/counter/package.json": '{ "name": "counter", "main": "index.js", "type": "module" }',
+        "node_modules/counter/index.js": "let n = 0; export const times = () => ++n;",
+      },
+    );
+    for (let trial = 1; trial <= 2; trial++) {
+      await rig.open();
+      expect(await get(rig, "/times")).toBe(String(trial));
+      await rig.close();
+    }
+  });
+
+  test("can keep a binding from the top of the file: it's the open trial's", async () => {
+    const rig = rigFor(
+      `import { db, kv } from "./db.js";
+      export class Room {}
+      export default { fetch: async () => { await kv.put("k", "v"); return Response.json([await kv.get("k"), await db.prepare("select 1 as one").first("one")]); } };`,
+      { d1_databases: [{ binding: "DB", database_name: "db", database_id: "db" }] },
+      builtins(),
+      { "db.js": 'import { env } from "cloudflare:workers"; export const db = env.DB; export const kv = env.KV;' },
+    );
+    for (let trial = 0; trial < 2; trial++) {
+      await rig.open();
+      expect(await get(rig, "/")).toBe('["v",1]');
+      await rig.close();
+    }
+  });
+});
+
 describe("env", () => {
   test("is there at the top of the file, in the handler and in an object", async () => {
     const rig = rigFor(
@@ -154,6 +320,13 @@ describe("env", () => {
     expect(await get(rig, "/define")).toBe('[1,false,{"value":1,"writable":false,"enumerable":false,"configurable":true}]');
   });
 
+  test("is the same when the file imports the module again later", async () => {
+    const rig = rigFor(worker("", 'again: async () => (await import("cloudflare:workers")).env === env'));
+    await rig.open();
+    expect(await get(rig, "/again")).toBe("true");
+    await rig.close();
+  });
+
   test("can still be changed after Object.preventExtensions or a failed Object.freeze, as workerd", async () => {
     const rig = rigFor(
       worker(
@@ -166,6 +339,40 @@ describe("env", () => {
     expect(await get(rig, "/prevent")).toBe("[1,1]");
     expect(await get(rig, "/freeze")).toBe('[true,"changed","changed"]');
   });
+
+  for (const [name, runtime] of RUNTIMES) {
+    test(`starts over after a reset and in the next trial, whatever an app did to it, on ${name}`, async () => {
+      const rig = rigFor(
+        `${worker(
+          "",
+          `change: () => {
+             Object.setPrototypeOf(env, { leaked: 42 });
+             const seen = look();
+             for (const close of [Object.preventExtensions, Object.freeze, Object.seal]) try { close(env); } catch {}
+             return seen;
+           },
+           look: () => look()`,
+        )}
+        function look() {
+          const seen = [Object.keys(env).includes("GREETING"), { ...env }.GREETING, Object.getOwnPropertyDescriptor(env, "GREETING").value, Object.isExtensible(env), Object.getPrototypeOf(env) === Object.prototype, "leaked" in env];
+          Object.defineProperty(env, "DEFINED", { value: 1, configurable: true });
+          return [...seen, env.DEFINED];
+        }`,
+        {},
+        runtime(),
+      );
+      await rig.open();
+      // As on workerd, the new prototype can be read back, but its properties aren't on `env`.
+      expect(await get(rig, "/change")).toBe('[true,"hello","hello",true,false,false,1]');
+      await rig.act("worker", { kind: "reset-isolate", isolate: "worker" });
+      const fresh = '[true,"hello","hello",true,true,false,1]';
+      expect(await get(rig, "/look")).toBe(fresh);
+      await get(rig, "/change");
+      await rig.close();
+      await rig.open();
+      expect(await get(rig, "/look")).toBe(fresh);
+    });
+  }
 
   test("lasts as long as the isolate: objects of a class share it, eviction keeps it, a reset doesn't", async () => {
     const rig = rigFor(
@@ -225,6 +432,24 @@ describe("env", () => {
       await two.close();
       expect(await get(one, "/read")).toBe('["one","one"]');
       expect(await get(one, "/attic/read")).toBe('["one","one"]');
+    });
+
+    test(`is each Worker's own in a file it loads late, with two open, on ${name}`, async () => {
+      const source = `import { DurableObject, env } from "cloudflare:workers";
+        export class Room {}
+        export default { fetch: async (request) => {
+          if (request.url.endsWith("/skip")) return new Response("skipped");
+          const late = await import("./late.js");
+          return Response.json([env.GREETING, late.env.GREETING, late.DurableObject === DurableObject]);
+        } };`;
+      const [a, b] = ["one", "two"].map((GREETING) => rigFor(source, { vars: { GREETING } }, runtime(), { "late.js": 'export * from "cloudflare:workers";' }));
+      await a!.open();
+      await b!.open();
+      expect(await get(b!, "/skip")).toBe("skipped");
+      expect(await get(a!, "/")).toBe('["one","one",true]');
+      expect(await get(b!, "/")).toBe('["two","two",true]');
+      await a!.close();
+      await b!.close();
     });
 
     test(`works for the object that's running in a promise made at the top of the file, on ${name}`, async () => {
@@ -397,7 +622,10 @@ function answer(files: Record<string, string>, first = ""): string {
       await rig.close();`,
     ...files,
   };
-  for (const [name, text] of Object.entries(all)) writeFileSync(join(dir, name), text);
+  for (const [name, text] of Object.entries(all)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
   const p = Bun.spawnSync([process.execPath, join(dir, "run.ts")], { stdout: "pipe", stderr: "pipe" });
   return p.stdout.toString().trim() || p.stderr.toString();
 }
@@ -410,6 +638,69 @@ describe("a project with a cloudflare:workers of its own", () => {
     const plugin = 'Bun.plugin({ name: "own", setup: (b) => void b.module("cloudflare:workers", () => ({ exports: { marker: "own plugin" }, loader: "object" })) });';
     expect(answer({}, plugin)).toBe("own plugin");
   });
+
+  test("gets it loaded once per trial, as the app's files are", () => {
+    const files = {
+      "wrangler.json": JSON.stringify(CONFIG),
+      "worker.js": `import { counter } from "cloudflare:workers";
+        export class Room { fetch() { return new Response(String(++counter.n)); } }
+        export default { fetch: async (request, env) => new Response(++counter.n + " " + await (await env.ROOM.getByName("a").fetch(request)).text()) };`,
+      "run.ts": `let made = 0;
+        Bun.plugin({ name: "own", setup: (b) => void b.module("cloudflare:workers", () => (made++, { exports: { counter: { n: 0 } }, loader: "object" })) });
+        const { cloudflare } = await import(${JSON.stringify(import.meta.resolve("../src/index.ts"))});
+        const { Rig } = await import(${JSON.stringify(import.meta.resolve("./helpers.ts"))});
+        const rig = new Rig(cloudflare({ wrangler: new URL("./wrangler.json", import.meta.url) }));
+        for (let trial = 0; trial < 2; trial++) {
+          await rig.open();
+          const c = rig.send("/", "GET");
+          await rig.run();
+          console.log(rig.response(c).text);
+          await rig.close();
+        }
+        console.log(made);`,
+    };
+    // Once per trial, and once to find it.
+    expect(answer(files)).toBe("1 2\n1 2\n3");
+  });
+});
+
+test("a Worker that doesn't import it keeps its packages loaded, also one that only mentions it", () => {
+  const files = {
+    "worker.js": 'import times from "./node_modules/counter.js"; export default { fetch: () => new Response(String(times())) };',
+    "run.ts": `const { cloudflare } = await import(${JSON.stringify(import.meta.resolve("../src/index.ts"))});
+      const { Rig } = await import(${JSON.stringify(import.meta.resolve("./helpers.ts"))});
+      const rig = new Rig(cloudflare({ main: new URL("./worker.js", import.meta.url).pathname }));
+      for (let trial = 0; trial < 2; trial++) {
+        await rig.open();
+        const c = rig.send("/", "GET");
+        await rig.run();
+        console.log(rig.response(c).text);
+        await rig.close();
+      }`,
+    "node_modules/counter.js": 'let n = 0; export default () => ++n; export const later = () => import("cloudflare:workers");',
+  };
+  expect(answer(files)).toBe("1\n2");
+});
+
+test("a package that was loaded before the first trial stays loaded, and reads the open trial's env", () => {
+  const files = {
+    "worker.js": `import { read } from "./node_modules/reader.js";
+      export default { fetch: async (request, env) => { await env.KV.put("n", "1"); return new Response(await read()); } };`,
+    "wrangler.json": JSON.stringify({ main: "worker.js", kv_namespaces: [{ binding: "KV", id: "kv" }] }),
+    "run.ts": `await import("./node_modules/reader.js");
+      const { cloudflare } = await import(${JSON.stringify(import.meta.resolve("../src/index.ts"))});
+      const { Rig } = await import(${JSON.stringify(import.meta.resolve("./helpers.ts"))});
+      const rig = new Rig(cloudflare({ wrangler: new URL("./wrangler.json", import.meta.url) }));
+      for (let trial = 0; trial < 2; trial++) {
+        await rig.open();
+        const c = rig.send("/", "GET");
+        await rig.run();
+        console.log(rig.response(c).text);
+        await rig.close();
+      }`,
+    "node_modules/reader.js": 'let late, n = 0; export const read = async () => (await (late ??= await import("cloudflare:workers")).env.KV.get("n")) + " " + ++n;',
+  };
+  expect(answer(files)).toBe("1 1\n1 2");
 });
 
 describe("what isn't supported yet", () => {

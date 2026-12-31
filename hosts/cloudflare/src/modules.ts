@@ -3,7 +3,10 @@
  * Every other name workerd exports is a placeholder: it can be imported, and using it fails the trial.
  */
 
+import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname } from "node:path";
+import { forgetAppModules, loadedModules } from "@tear/host/system";
 import { isState } from "./state.ts";
 
 type Env = Record<string, unknown>;
@@ -15,15 +18,6 @@ export interface ModuleHost {
   /** Fails the trial with the reason, and throws it. */
   unsupported(what: string): never;
 }
-
-let host: ModuleHost;
-
-/** Makes the module read from this trial. A process has one copy of the module, and can have several trials open. */
-export function serveModules(trial: ModuleHost): void {
-  host = trial;
-}
-
-const unsupported = (name: string): never => host.unsupported(`${name} from cloudflare:workers`);
 
 /** Stands for the object `target` returns, which can change. */
 function proxy(target: () => object): Env {
@@ -39,69 +33,128 @@ function proxy(target: () => object): Env {
 }
 
 /** Keeps the `ctx` and `env` it's constructed with, and refuses the same arguments as workerd, in its words. */
-class DurableObject {
-  protected ctx: unknown;
-  protected env: unknown;
+const durableObject = () =>
+  class DurableObject {
+    protected ctx: unknown;
+    protected env: unknown;
 
-  // Rest parameters, so its `length` is 0 as in workerd.
-  constructor(...[ctx, env]: unknown[]) {
-    const wrong = (n: number, type: string) => new TypeError(`Failed to construct 'DurableObjectBase': constructor parameter ${n} is not of type '${type}'.`);
-    if (!isState(ctx)) throw wrong(1, "DurableObjectState");
-    if ((typeof env !== "object" && typeof env !== "function") || env === null) throw wrong(2, "Object");
-    this.ctx = ctx;
-    this.env = env;
-  }
+    // Rest parameters, so its `length` is 0 as in workerd.
+    constructor(...[ctx, env]: unknown[]) {
+      const wrong = (n: number, type: string) => new TypeError(`Failed to construct 'DurableObjectBase': constructor parameter ${n} is not of type '${type}'.`);
+      if (!isState(ctx)) throw wrong(1, "DurableObjectState");
+      if ((typeof env !== "object" && typeof env !== "function") || env === null) throw wrong(2, "Object");
+      this.ctx = ctx;
+      this.env = env;
+    }
+  };
+
+/** A method name, so using it does nothing by itself. */
+const RESTORE = Symbol("cloudflare:workers:restore");
+
+/**
+ * A trial's `cloudflare:workers`. The function it returns makes an isolate's copy: each has its own
+ * `env`, as an app can freeze it or change its prototype. The classes are the trial's, as isolates
+ * share the app's other files, and a base class in one has to extend the Worker's `DurableObject`.
+ */
+export function workersModule(host: ModuleHost): () => Record<string, unknown> {
+  const unsupported = (name: string): never => host.unsupported(`${name} from cloudflare:workers`);
+  /** A class that can be extended but not constructed, so an app can define classes the test never uses. */
+  const placeholderClass = (name: string) =>
+    ({
+      [name]: class {
+        constructor() {
+          unsupported(name);
+        }
+      },
+    })[name]!;
+  const shared = {
+    DurableObject: durableObject(),
+    WorkerEntrypoint: placeholderClass("WorkerEntrypoint"),
+    WorkflowEntrypoint: placeholderClass("WorkflowEntrypoint"),
+    RpcTarget: placeholderClass("RpcTarget"),
+    RpcStub: placeholderClass("RpcStub"),
+    RpcPromise: placeholderClass("RpcPromise"),
+    RpcProperty: placeholderClass("RpcProperty"),
+    ServiceStub: placeholderClass("ServiceStub"),
+    waitUntil: () => unsupported("waitUntil"),
+    withEnv: () => unsupported("withEnv"),
+    withExports: () => unsupported("withExports"),
+    withEnvAndExports: () => unsupported("withEnvAndExports"),
+    abortIsolate: () => unsupported("abortIsolate"),
+    exports: proxy(() => unsupported("exports")),
+    cache: proxy(() => unsupported("cache")),
+    tracing: proxy(() => unsupported("tracing")),
+    restore: RESTORE,
+  };
+  return () => ({ ...shared, env: proxy(() => host.env()) });
 }
 
-/** A class that can be extended but not constructed, so an app can define classes the test never uses. */
-const placeholderClass = (name: string) =>
-  ({
-    [name]: class {
-      constructor() {
-        unsupported(name);
-      }
-    },
-  })[name]!;
-
-const workers = {
-  DurableObject,
-  env: proxy(() => host.env()),
-  WorkerEntrypoint: placeholderClass("WorkerEntrypoint"),
-  WorkflowEntrypoint: placeholderClass("WorkflowEntrypoint"),
-  RpcTarget: placeholderClass("RpcTarget"),
-  RpcStub: placeholderClass("RpcStub"),
-  RpcPromise: placeholderClass("RpcPromise"),
-  RpcProperty: placeholderClass("RpcProperty"),
-  ServiceStub: placeholderClass("ServiceStub"),
-  waitUntil: () => unsupported("waitUntil"),
-  withEnv: () => unsupported("withEnv"),
-  withExports: () => unsupported("withExports"),
-  withEnvAndExports: () => unsupported("withEnvAndExports"),
-  abortIsolate: () => unsupported("abortIsolate"),
-  exports: proxy(() => unsupported("exports")),
-  cache: proxy(() => unsupported("cache")),
-  tracing: proxy(() => unsupported("tracing")),
-  // A method name, so using it does nothing by itself.
-  restore: Symbol("cloudflare:workers:restore"),
-};
-
 const NAME = "cloudflare:workers";
+const moduleCache = createRequire(import.meta.url).cache as Record<string, unknown>;
+/** Makes the copy for the isolate that loads next. Unset until `cloudflare:workers` is registered. */
+let makeCopy: (() => Record<string, unknown>) | undefined;
+/** Whether anything in this process has imported tear's. */
+let imported = false;
+/** The Workers whose project has a `cloudflare:workers` of its own. */
+const withOwn = new Set<string>();
 
-/** Whether `cloudflare:workers` can be imported already: from a tsconfig path or Bun plugin of the project's, or an earlier trial. */
-async function exists(main: string): Promise<boolean> {
+/** Whether the project has a `cloudflare:workers` of its own, from a tsconfig path or a Bun plugin. */
+async function hasOwn(main: string): Promise<boolean> {
   try {
     Bun.resolveSync(NAME, dirname(main));
     return true;
   } catch {
-    return import(NAME).then(() => true, () => false);
+    const before = loadedModules();
+    const own = await import(NAME).then(() => true, () => false);
+    // The trial loads it again, as it does the app's files.
+    forgetAppModules(before);
+    return own;
   }
 }
 
-/** Makes `cloudflare:workers` importable in this process. */
-export async function registerModules(main: string): Promise<void> {
-  if (await exists(main)) return;
+/** Makes `cloudflare:workers` importable in this process, unless the project has its own. */
+export async function registerModule(main: string): Promise<void> {
+  if (makeCopy !== undefined || withOwn.has(main)) return;
+  if (await hasOwn(main)) return void withOwn.add(main);
+  makeCopy = () => ({});
   Bun.plugin({
     name: "tear-cloudflare-workers",
-    setup: (build) => void build.module(NAME, () => ({ exports: workers, loader: "object" })),
+    setup: (build) =>
+      void build.module(NAME, () => {
+        imported = true;
+        return { exports: makeCopy!(), loader: "object" };
+      }),
   });
+}
+
+/** Gives the isolate that loads next a copy from `make`. With `late`, only if the last copy was another trial's. */
+export function serveModule(make: () => Record<string, unknown>, late = false): void {
+  if (makeCopy === undefined || (late && makeCopy === make)) return;
+  makeCopy = make;
+  delete moduleCache[NAME];
+}
+
+/** The package files that trials have loaded and that are still loaded. */
+const packageFiles = new Set<string>();
+/** Whether a package's file names `cloudflare:workers`, by path. */
+const namesIt = new Map<string, boolean>();
+
+/**
+ * Forgets the app's files that were loaded since `before`. Packages stay loaded, unless one of them
+ * uses `cloudflare:workers`: it keeps the classes it got, so all of them are loaded again, also
+ * those from earlier trials, which may have got it from a file they loaded late.
+ */
+export function forgetApp(before: Set<string>): void {
+  for (const path of loadedModules()) if (!before.has(path) && path.includes("/node_modules/")) packageFiles.add(path);
+  const usesIt = (path: string): boolean => {
+    let names = namesIt.get(path);
+    if (names === undefined) namesIt.set(path, (names = existsSync(path) && readFileSync(path, "utf8").includes(NAME)));
+    return names;
+  };
+  const packages = imported && [...packageFiles].some(usesIt);
+  if (packages) {
+    for (const path of packageFiles) before.delete(path);
+    packageFiles.clear();
+  }
+  forgetAppModules(before, packages);
 }

@@ -70,7 +70,6 @@ import {
   type VirtualClock,
   type WireMessage,
   emptyLog,
-  forgetAppModules,
   loadedModules,
   raw,
   rawMacrotask,
@@ -80,7 +79,7 @@ import {
 import { deserializeStructured, serializeStructured } from "./codec.ts";
 import { D1Store } from "./d1.ts";
 import { type BindingContext, type KVNamespace, KvStore } from "./kv.ts";
-import { type ModuleHost, registerModules, serveModules } from "./modules.ts";
+import { forgetApp, registerModule, serveModule, workersModule } from "./modules.ts";
 import { partialBinding } from "./partial.ts";
 import { type Envelope, makeBatch, producer } from "./queues.ts";
 import { encodeStructured } from "./codec.ts";
@@ -335,6 +334,8 @@ interface Trial {
   readonly no: number;
   /** The modules that were loaded before it. */
   readonly loadedBefore: Set<string>;
+  /** Makes an isolate's copy of `cloudflare:workers`. */
+  readonly workers: () => Record<string, unknown>;
   /** One copy of the Worker's module per isolate (`worker`, or a Durable Object class). */
   readonly isolates: Map<string, Record<string, unknown>>;
   /** Each class's `env`, shared by its objects as their module is. */
@@ -477,11 +478,6 @@ let trials = 0;
 /** The `cloudflare()` platform adapter. */
 export class CloudflarePlatform implements PlatformAdapter {
   private trial: Trial | null = null;
-  /** What `cloudflare:workers` reads: the `env` of the node whose code is running. */
-  private readonly modules: ModuleHost = {
-    env: () => this.trial?.isolateEnvs.get(this.trial.dos.get(this.running())?.className ?? "") ?? this.trial?.workerEnv ?? {},
-    unsupported: (what) => this.unsupported(what),
-  };
   private config: WranglerConfig | null = null;
   private configFailure: { readonly error: unknown } | null = null;
   readonly workerNode: string;
@@ -571,8 +567,7 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   private async openTrial(req: SystemOpenRequest, runtime: RuntimeAdapter, clock: VirtualClock): Promise<void> {
     const cfg = this.wrangler;
-    await registerModules(cfg.main);
-    serveModules(this.modules);
+    await registerModule(cfg.main);
     for (const cls of Object.keys(this.opts.durableObjects ?? {})) {
       if (!(runtime instanceof EffectRuntimeAdapter)) throw new SystemFailure("defect", `class ${cls} is wired as Effect, which needs the effect() runtime`);
       if (!cfg.durableObjects.some((b) => b.className === cls)) throw new SystemFailure("defect", `class ${cls} is wired as Effect but has no binding`);
@@ -610,6 +605,11 @@ export class CloudflarePlatform implements PlatformAdapter {
       extraEnv: {},
       no: ++trials,
       loadedBefore: loadedModules(),
+      workers: workersModule({
+        // The `env` of the node whose code is running, in the trial that's open: a package that was loaded before the first trial can keep this one's.
+        env: () => this.trial?.isolateEnvs.get(this.trial.dos.get(this.running())?.className ?? "") ?? this.trial?.workerEnv ?? {},
+        unsupported: (what) => this.unsupported(what),
+      }),
       isolates: new Map(),
       isolateEnvs: new Map(),
       isolateGen: new Map(),
@@ -1124,7 +1124,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     t.shm?.close();
     uninstallPlatformGlobals();
     (t.runtime as { uninstall?: () => void }).uninstall?.();
-    forgetAppModules(t.loadedBefore);
+    forgetApp(t.loadedBefore);
   }
 
   drainOut(): Message[] {
@@ -1196,10 +1196,10 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   // -------------------------------------------------------------------------------------------
 
-  /** The open trial. Everything that runs the app's code starts here, so its `cloudflare:workers` is this trial's from now on. */
+  /** The open trial. Everything that runs the app's code starts here, so what it imports late is this trial's, not another open one's. */
   private live(): Trial {
     if (this.trial === null) throw new SystemFailure("not-open", "the cloudflare() platform has no open trial");
-    serveModules(this.modules);
+    serveModule(this.trial.workers, true);
     return this.trial;
   }
 
@@ -1221,6 +1221,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const spec = `${this.wrangler.main}?tear-isolate=${t.no}.${encodeURIComponent(key)}.${t.isolateGen.get(key) ?? 0}`;
     const load = async () => {
       try {
+        serveModule(t.workers);
         return (await import(spec)) as Record<string, unknown>;
       } finally {
         // An async function that the file calls without waiting for it can still get to a fetch. And
