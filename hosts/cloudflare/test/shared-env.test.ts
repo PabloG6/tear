@@ -10,7 +10,7 @@ import { builtins } from "@tear/host/builtins";
 import { effect } from "@tear/host/effect";
 import { Effect, Layer } from "effect";
 import { type CloudflareOptions, cloudflare } from "../src/index.ts";
-import { Rig } from "./helpers.ts";
+import { MS, Rig } from "./helpers.ts";
 
 const dirs: string[] = [];
 const rigs: Rig[] = [];
@@ -114,7 +114,72 @@ describe("env", () => {
     expect(await get(rig, "/read")).toBe("hello");
   });
 
+  test("on builtins(), an interval repeats, and --schedule reorders crypto's callbacks but not immediates", async () => {
+    const rig = rigFor(
+      worker(`
+        async ticks() { let n = 0; await new Promise((done) => { const id = setInterval(() => { if (++n === 3) { clearInterval(id); done(); } }, 0); }); return "3 ticks"; }
+        async order() {
+          const got = [];
+          for (const m of ["a", "b", "c"]) { crypto.randomBytes(8, () => got.push(m)); setImmediate(() => got.push(m.toUpperCase())); }
+          while (got.length < 6) await new Promise((next) => setImmediate(next));
+          return got.join("");
+        }`) + '\nimport crypto from "node:crypto";',
+      { compatibility_flags: ["nodejs_compat"] },
+      { runtime: builtins() },
+    );
+    await rig.open();
+    const ticks = rig.send("/a/ticks", "GET");
+    await rig.run();
+    for (let i = 0; i < 3; i++) await rig.timers("do:Room/a", rig.T + MS);
+    await rig.run();
+    expect(rig.response(ticks)?.text).toBe("3 ticks");
+    const callbacks = new Set<string>();
+    const immediates = new Set<string>();
+    for (let seed = 1n; seed <= 20n; seed++) {
+      const c = rig.send("/a/order", "GET");
+      while (rig.queue.length > 0) {
+        const m = rig.queue.shift()!;
+        await rig.handle({ op: "turn", node: m.to, nowNs: rig.T, deliver: m, schedules: { runtime: { strategy: "random", seed } } });
+      }
+      const { text } = rig.response(c)!;
+      callbacks.add(text.replace(/[A-Z]/g, ""));
+      immediates.add(text.replace(/[a-z]/g, ""));
+    }
+    expect(callbacks.size).toBeGreaterThan(1);
+    expect([...immediates]).toEqual(["ABC"]);
+  });
+
   for (const [name, runtime] of RUNTIMES) {
+    for (const later of ["setTimeout(use, 5)", "setInterval(use, 5)", "setImmediate(use)", 'AbortSignal.timeout(5).addEventListener("abort", use)', "ch.port1.onmessage = use; ch.port2.postMessage(1)"]) {
+      test(`${later} works for the object that calls it, after waiting for a promise of another's, on ${name}`, async () => {
+        const rig = rigFor(
+          worker(`
+            async go() {
+              cached ??= this.env.API.fetch("http://api/init").then((res) => res.text());
+              await cached;
+              const ch = new MessageChannel();
+              await new Promise((done) => {
+                const use = () => { ch.port1.close(); this.env.JOBS.send("job"); kept.jobs.send("job"); this.env.API.fetch("http://api/late"); done(); };
+                ${later};
+              });
+              return "done";
+            }`) + "\nlet cached;",
+          { services: [{ binding: "API", service: "payments" }], queues: { producers: [{ binding: "JOBS", queue: "jobs" }], consumers: [{ queue: "jobs" }] } },
+          { runtime: runtime() },
+        );
+        await rig.open();
+        rig.send("/a/go", "GET");
+        rig.send("/b/go", "GET");
+        await rig.run();
+        expect(rig.payments.map((m) => m.from)).toEqual(["do:Room/a"]);
+        rig.pay(rig.payments[0]!);
+        const out = (await rig.run()).flatMap((r) => r.out);
+        for (const node of ["do:Room/a", "do:Room/b"]) out.push(...(await rig.timers(node, rig.T + 5n * MS)).out);
+        expect(out.filter((m) => m.kind === "enqueue").map((m) => m.from).sort()).toEqual(["do:Room/a", "do:Room/a", "do:Room/b", "do:Room/b"]);
+        expect(rig.payments.map((m) => m.from).sort()).toEqual(["do:Room/a", "do:Room/b"]);
+      });
+    }
+
     test(`a binding the class keeps works for each object while another is held or restarted, on ${name}`, async () => {
       const rig = rigFor(
         worker(`

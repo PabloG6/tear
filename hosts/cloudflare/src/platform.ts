@@ -1277,6 +1277,10 @@ export class CloudflarePlatform implements PlatformAdapter {
     for (const p of cfg.queueProducers) {
       env[p.binding] = producer(p.queue, {
         ...ctx,
+        // The spread would keep whichever node is running now.
+        get node() {
+          return ctx.node;
+        },
         newId: () => hex(this.nextUnique(t)) + hex(this.nextUnique(t)),
         enqueue: (queue, envelopes, delaySeconds) => this.enqueue(t, this.running(), queue, envelopes, delaySeconds),
       });
@@ -2472,6 +2476,13 @@ function routeToWires(
       const wire = wires.get(node);
       return wire === undefined ? Promise.reject(new SystemFailure("unhooked-traffic", `${node} has no connections to send on`)) : wire.fetch(input, init);
     }) as typeof globalThis.fetch;
+    // A node can wait for a promise of another's, and carry on during that one's turn. A timer it sets
+    // then is still its own.
+    const timer = h.timer.bind(h);
+    h.timer = (kind, fn, delayMs, repeat, queue) => {
+      const owner = runningNode.getStore();
+      return timer(kind, owner === undefined || owner === node ? fn : () => runningNode.run(owner, fn), delayMs, repeat, queue);
+    };
     h.escape = (e) => {
       wires.get(node)?.failures.push(new SystemFailure(e.kind, `${node}: ${e.api} ${e.site}: it escapes tear's network (only fetch reaches the system's nodes and fake services)`));
     };
