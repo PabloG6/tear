@@ -101,6 +101,17 @@ for (const [name, runtime] of RUNTIMES) {
       expect(rig.response(c)?.text).toBe("ok");
     });
 
+    test("the listener for refused fetches goes when the last trial closes", async () => {
+      const before = process.listenerCount("unhandledRejection");
+      const [first, second] = [rigFor(PAYMENTS, runtime()), rigFor(PAYMENTS, runtime())];
+      await open(first);
+      await open(second);
+      await first.close();
+      expect(process.listenerCount("unhandledRejection")).toBeGreaterThan(before);
+      await second.close();
+      expect(process.listenerCount("unhandledRejection")).toBe(before);
+    });
+
     test("fetch in a handler still works", async () => {
       const rig = rigFor("", runtime());
       await open(rig);
@@ -132,23 +143,29 @@ describe("a rejection that the file leaves unhandled", () => {
         const { cloudflare } = await import(${JSON.stringify(import.meta.resolve("../src/index.ts"))});
         const { Rig } = await import(${JSON.stringify(import.meta.resolve("./helpers.ts"))});
         const rig = new Rig(cloudflare({ main: ${JSON.stringify(join(dir, "worker.js"))}, bindings: [{ name: "ROOM", className: "Room" }], runtime: ${runtime} }));
-        await rig.open();
-        for (const path of ["/", "/room"]) {
+        const before = process.listenerCount("unhandledRejection");
+        const opened = await rig.open().then(() => true, (err) => console.log(err.message));
+        for (const path of opened ? ["/", "/room"] : []) {
           const c = rig.send(path, "GET");
           for (const r of await rig.run()) if (!r.ok) throw new Error(r.error.message);
           console.log(rig.response(c)?.text);
         }
-        await rig.close();`;
+        await rig.close();
+        if (process.listenerCount("unhandledRejection") !== before) throw new Error("a listener stayed");`;
       const r = Bun.spawnSync([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
       return { out: r.stdout.toString(), err: r.stderr.toString(), ok: r.success };
     };
 
     describe(`on ${runtime ?? "the default runtime"}`, () => {
-      for (const top of [`async function warm() { await ${PAYMENTS}; } warm()`, `${PAYMENTS}.then((res) => res.text())`, `const saved = ${PAYMENTS}; globalThis.use = () => { saved.then((res) => res.text()); }`]) {
+      for (const top of [`async function warm() { await ${PAYMENTS}; } warm()`, `${PAYMENTS}.then((res) => res.text())`, `Promise.any([${PAYMENTS}])`, `Promise.any([Promise.any([${PAYMENTS}]), ${PAYMENTS}])`, `const saved = ${PAYMENTS}; globalThis.use = () => { saved.then((res) => res.text()); }`]) {
         test(`the Worker runs if it's a refused fetch: ${top}`, () => {
           expect(run(top)).toEqual({ out: "ran\nroom\n", err: "", ok: true });
         });
       }
+
+      test("a file that then fails to load only fails to load", () => {
+        expect(run(`${PAYMENTS}.then((res) => res.text()); await ${PAYMENTS}`)).toEqual({ out: `open failed: ${REFUSED}\n`, err: "", ok: true });
+      });
 
       // workerd runs the Worker here too. tear doesn't, on purpose: it's a bug in the app.
       test("any other still fails", () => {
@@ -157,6 +174,14 @@ describe("a rejection that the file leaves unhandled", () => {
         expect(r.err).toContain("the app's own");
         expect(r.err).not.toContain("onUnhandled");
       });
+
+      for (const top of [`Promise.any([${PAYMENTS}, Promise.reject(new Error("the app's own"))])`, "Promise.any([])", `${PAYMENTS}; Promise.any([])`, `${PAYMENTS}; const err = new AggregateError([]); err.errors.push(err); Promise.reject(err)`]) {
+        test(`so does one that isn't only refused fetches: ${top}`, () => {
+          const r = run(top);
+          expect(r.ok).toBe(false);
+          expect(r.err).toMatch(/AggregateError|the app's own/);
+        });
+      }
 
       if (runtime?.startsWith("effect")) {
         test("any other goes to the process's own listener", () => {

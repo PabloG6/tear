@@ -448,6 +448,18 @@ class NodeRuntime implements ActiveNode {
 export const harmlessRejections = new WeakSet<object>();
 
 /**
+ * Whether an app can leave `reason` unhandled: one of `harmlessRejections`, or an `AggregateError`
+ * (`Promise.any`'s) of nothing else. An empty one is the app's own mistake, from `Promise.any([])`.
+ * `parents` are the ones `reason` is in, as an `AggregateError` can hold itself.
+ */
+export function isHarmlessRejection(reason: unknown, parents: readonly unknown[] = []): boolean {
+  if (harmlessRejections.has(reason as object)) return true;
+  if (!(reason instanceof AggregateError) || parents.includes(reason)) return false;
+  const { errors } = reason;
+  return Array.isArray(errors) && errors.length > 0 && errors.every((err) => isHarmlessRejection(err, [...parents, reason]));
+}
+
+/**
  * Patches the globals onto tear's clock and a seeded random stream per node, and runs each
  * invocation until the node is quiet: due timers fire in due-then-registration order, and
  * microtasks, zero-delay timers, `setImmediate` and `MessageChannel` messages drain within the
@@ -477,7 +489,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
    * so a sibling runtime in the same process (two hosts in one test) is never blamed.
    */
   private readonly onUnhandled = (reason: unknown, promise: Promise<unknown>) => {
-    if (this.current === null || active()?.owner !== this || harmlessRejections.has(reason as object)) return;
+    if (this.current === null || active()?.owner !== this || isHarmlessRejection(reason)) return;
     this.current.rejections.set(promise, reason);
   };
   /** A rejection handled after it was reported (`try { await slow; await fast } catch`) fails nothing. */

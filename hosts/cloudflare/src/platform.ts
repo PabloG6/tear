@@ -1176,10 +1176,13 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (have !== undefined) return have;
     const spec = `${this.wrangler.main}?tear-isolate=${t.no}.${encodeURIComponent(key)}.${t.isolateGen.get(key) ?? 0}`;
     const load = async () => {
-      const loaded = (await import(spec)) as Record<string, unknown>;
-      // An async function that the file calls without waiting for it can still get to a fetch.
-      await rawMacrotask();
-      return loaded;
+      try {
+        return (await import(spec)) as Record<string, unknown>;
+      } finally {
+        // An async function that the file calls without waiting for it can still get to a fetch. And
+        // if the file failed, what it left unhandled is reported before the trial closes.
+        await rawMacrotask();
+      }
     };
     let mod: Record<string, unknown>;
     t.loading = true;

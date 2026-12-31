@@ -4,7 +4,7 @@
  * and the socket objects a Durable Object accepts with the hibernation API (`ctx.acceptWebSocket`).
  */
 import type { Body } from "@tear/host/system";
-import { bytesOf } from "./wire.ts";
+import { bytesOf, forgetRefusals } from "./wire.ts";
 
 export const READY_CONNECTING = 0;
 export const READY_OPEN = 1;
@@ -545,6 +545,7 @@ export function installPlatformGlobals(nowNs: () => bigint = () => 0n): void {
 
 export function uninstallPlatformGlobals(): void {
   if (installed === 0 || --installed > 0) return;
+  forgetRefusals();
   uninstallSocketPrototype();
   const g = globalThis as unknown as Record<string, unknown>;
   g["Response"] = saved!.Response;

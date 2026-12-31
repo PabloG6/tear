@@ -7,7 +7,7 @@
  * `response` with `stream: true` followed by `chunk`s and `end` or `reset`. A turn's stream heads,
  * chunks and ends go out when {@link Wire.flush} runs.
  */
-import { harmlessRejections } from "@tear/host/builtins";
+import { harmlessRejections, isHarmlessRejection } from "@tear/host/builtins";
 import { SystemFailure, handshakeHeaders, headerMapOf, headerOf, protocolsOf, raw, webHeaders } from "@tear/host/system";
 import type { Body, Message, WireMessage } from "@tear/host/system";
 import { PlatformResponse, type TearWebSocket } from "./websocket.ts";
@@ -112,10 +112,15 @@ interface Inbound {
  * other rejection gets what it would without this listener: rejected again, it ends the process.
  */
 const onUnhandled = (reason: unknown): void => {
-  if (harmlessRejections.has(reason as object) || process.listenerCount("unhandledRejection") > 1) return;
+  if (isHarmlessRejection(reason) || process.listenerCount("unhandledRejection") > 1) return;
   process.off("unhandledRejection", onUnhandled);
   void Promise.reject(reason);
 };
+
+/** Stops listening for refused `fetch`es, once no trial is open. */
+export function forgetRefusals(): void {
+  process.off("unhandledRejection", onUnhandled);
+}
 
 /** What I/O at the top of a Worker's file gets, in workerd's words. The Worker runs if it doesn't wait for it. */
 function refusedAtTop(): Promise<never> {
