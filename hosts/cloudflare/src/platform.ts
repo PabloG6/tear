@@ -1246,8 +1246,9 @@ export class CloudflarePlatform implements PlatformAdapter {
     while (d.held.length > 0 && d.held[0]!.w <= d.writes.confirmed) t.out.push(d.held.shift()!.m);
   }
 
+  /** The node whose code is running. What a file sets up as it loads has none of its own: it runs for the node whose turn it is. */
   private running(): string {
-    return runningNode.getStore() ?? this.workerNode;
+    return runningNode.getStore() ?? currentTimeHandler()?.node ?? this.workerNode;
   }
 
   /** The env a Worker or object sees: namespaces, KV, D1, queues, vars, extras. */

@@ -114,6 +114,22 @@ describe("env", () => {
     expect(await get(rig, "/read")).toBe("hello");
   });
 
+  for (const [name, runtime] of RUNTIMES) {
+    test(`a promise made at the top of the file works for the object that resolves it, on ${name}`, async () => {
+      const rig = rigFor(
+        worker(`async ready() { const { name } = this.ctx.id; resolve[name](); await sent[name]; return "done"; }`) +
+          `\nconst resolve = {}, sent = {};
+          for (const name of ["a", "b"]) sent[name] = new Promise((ok) => { resolve[name] = ok; }).then(() => kept.jobs.send(name));`,
+        { queues: { producers: [{ binding: "JOBS", queue: "jobs" }], consumers: [{ queue: "jobs" }] } },
+        { runtime: runtime() },
+      );
+      await rig.open();
+      for (const name of ["a", "b"]) rig.send(`/${name}/ready`, "GET");
+      const out = (await rig.run()).flatMap((r) => r.out);
+      expect(out.filter((m) => m.kind === "enqueue").map((m) => m.from)).toEqual(["do:Room/a", "do:Room/b"]);
+    });
+  }
+
   test("on builtins(), an interval repeats, and --schedule reorders crypto's callbacks but not immediates", async () => {
     const rig = rigFor(
       worker(`
