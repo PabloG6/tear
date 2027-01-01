@@ -45,11 +45,7 @@ function rigFor(source: string, more: object = {}, runtime: CloudflareOptions["r
 
 async function get(rig: Rig, path: string): Promise<string> {
   const c = rig.send(path, "GET");
-  // A handler's `import()` reads files, which takes real time the host can't see: settle until it's done.
-  for (let i = 0; rig.response(c) === null && i < 1000; i++) {
-    for (const r of await rig.run()) if (!r.ok) throw new Error(r.error.message);
-    for (const node of new Set(["worker", ...rig.nodes])) await rig.settle(node);
-  }
+  for (const r of await rig.run()) if (!r.ok) throw new Error(r.error.message);
   return rig.response(c)!.text;
 }
 
@@ -254,7 +250,63 @@ describe("the app's other files", () => {
     }
   });
 
-  test("leave a package that doesn't import it loaded", async () => {
+  for (const [how, kind, code] of [
+    ["an import of a name it puts together", "module", 'const name = "cloudflare:" + "workers"; export const { DurableObject } = await import(name);'],
+    ["require()", "commonjs", 'exports.DurableObject = require("cloudflare:workers").DurableObject;'],
+    ["a file with a query", "module", 'export const { DurableObject } = await import("./room.js?v=2");'],
+  ]) {
+    test(`can come from a package through ${how}, which is loaded again for the next trial`, async () => {
+      const rig = rigFor(
+        `import * as server from "server"; ${worker("", "same: () => server.DurableObject === DurableObject")}`,
+        {},
+        builtins(),
+        {
+          "node_modules/server/package.json": JSON.stringify({ name: "server", main: "index.js", type: kind }),
+          "node_modules/server/index.js": code!,
+          "node_modules/server/room.js": 'export { DurableObject } from "cloudflare:workers";',
+        },
+      );
+      for (let trial = 0; trial < 3; trial++) {
+        await rig.open();
+        expect(await get(rig, "/same")).toBe("true");
+        await rig.close();
+      }
+    });
+  }
+
+  test("leave packages loaded after a trial in which none of them imports it", async () => {
+    const rig = rigFor(
+      `import "cloudflare:workers"; import { load, times } from "server";
+      export class Room {}
+      export default { fetch: async (request) => { if (request.url.endsWith("/use")) await load(); return new Response(String(times())); } };`,
+      {},
+      builtins(),
+      {
+        "node_modules/server/package.json": '{ "name": "server", "main": "index.js", "type": "module" }',
+        "node_modules/server/index.js": 'let n = 0; export const times = () => ++n; export const load = () => import("cloudflare:workers");',
+      },
+    );
+    for (const [path, times] of [["/", "1"], ["/use", "2"], ["/", "1"], ["/", "2"]] as const) {
+      await rig.open();
+      expect(await get(rig, path)).toBe(times);
+      await rig.close();
+    }
+  });
+
+  test("leave packages loaded if only the Worker's own file imports it, also when that's in a package", async () => {
+    const rig = rigFor("", { main: "node_modules/framework/worker.js" }, builtins(), {
+      "node_modules/framework/worker.js": 'import "cloudflare:workers"; export class Room {} export { default } from "counter";',
+      "node_modules/counter/package.json": '{ "name": "counter", "main": "index.js", "type": "module" }',
+      "node_modules/counter/index.js": "let n = 0; export default { fetch: () => new Response(String(++n)) };",
+    });
+    for (let trial = 1; trial <= 3; trial++) {
+      await rig.open();
+      expect(await get(rig, "/")).toBe(String(trial));
+      await rig.close();
+    }
+  });
+
+  test("leave a package loaded that only mentions it", async () => {
     const rig = rigFor(
       `import "./own.js"; import { times } from "counter"; ${worker("", "times: () => times()")}`,
       {},
@@ -262,7 +314,8 @@ describe("the app's other files", () => {
       {
         "own.js": 'import { env } from "cloudflare:workers"; export const kv = env.KV;',
         "node_modules/counter/package.json": '{ "name": "counter", "main": "index.js", "type": "module" }',
-        "node_modules/counter/index.js": "let n = 0; export const times = () => ++n;",
+        "node_modules/counter/index.js": `// Works in cloudflare:workers too: import { env } from "cloudflare:workers".
+          let n = 0; export const where = "cloudflare:workers"; export const times = () => ++n;`,
       },
     );
     for (let trial = 1; trial <= 2; trial++) {
@@ -682,10 +735,42 @@ test("a Worker that doesn't import it keeps its packages loaded, also one that o
   expect(answer(files)).toBe("1\n2");
 });
 
-test("a package that was loaded before the first trial stays loaded, and reads the open trial's env", () => {
+test("a package is loaded again after two trials that were open at once, too", () => {
   const files = {
-    "worker.js": `import { read } from "./node_modules/reader.js";
-      export default { fetch: async (request, env) => { await env.KV.put("n", "1"); return new Response(await read()); } };`,
+    "wrangler.json": JSON.stringify(CONFIG),
+    "worker.js": `import { DurableObject } from "cloudflare:workers";
+      export class Room {}
+      export default { fetch: async () => { const server = await import("server"); return new Response(server.times() + " " + (server.DurableObject === DurableObject)); } };`,
+    "node_modules/server/package.json": '{ "name": "server", "main": "index.js", "type": "module" }',
+    "node_modules/server/index.js": 'let n = 0; export const times = () => ++n; export { DurableObject } from "cloudflare:workers";',
+    "run.ts": `const { cloudflare } = await import(${JSON.stringify(import.meta.resolve("../src/index.ts"))});
+      const { Rig } = await import(${JSON.stringify(import.meta.resolve("./helpers.ts"))});
+      const [a, b] = [1, 2].map(() => new Rig(cloudflare({ wrangler: new URL("./wrangler.json", import.meta.url) })));
+      const ask = async (rig) => {
+        const c = rig.send("/", "GET");
+        await rig.run();
+        console.log(rig.response(c).text);
+      };
+      await a.open();
+      await ask(a);
+      await b.open();
+      await a.close();
+      await ask(b);
+      await b.close();
+      for (let trial = 0; trial < 2; trial++) {
+        await a.open();
+        await ask(a);
+        await a.close();
+      }`,
+  };
+  expect(answer(files)).toBe("1 true\n1 true\n1 true\n1 true");
+});
+
+test("a package that was loaded before the first trial stays loaded, as do the others, and reads the open trial's env", () => {
+  const files = {
+    "worker.js": `import { read } from "./node_modules/reader.js"; import times from "./node_modules/counter.js";
+      export default { fetch: async (request, env) => { await env.KV.put("n", "1"); return new Response(await read() + " " + times()); } };`,
+    "node_modules/counter.js": "let n = 0; export default () => ++n;",
     "wrangler.json": JSON.stringify({ main: "worker.js", kv_namespaces: [{ binding: "KV", id: "kv" }] }),
     "run.ts": `await import("./node_modules/reader.js");
       const { cloudflare } = await import(${JSON.stringify(import.meta.resolve("../src/index.ts"))});
@@ -700,10 +785,17 @@ test("a package that was loaded before the first trial stays loaded, and reads t
       }`,
     "node_modules/reader.js": 'let late, n = 0; export const read = async () => (await (late ??= await import("cloudflare:workers")).env.KV.get("n")) + " " + ++n;',
   };
-  expect(answer(files)).toBe("1 1\n1 2");
+  expect(answer(files)).toBe("1 1 1\n1 2 2");
 });
 
 describe("what isn't supported yet", () => {
+  for (const name of ["cloudflare:email", "cloudflare:workers-ai"]) {
+    test(`${name} isn't found, also next to cloudflare:workers`, async () => {
+      const rig = rigFor(`import "cloudflare:workers"; import "${name}"; export class Room {} export default { fetch() {} };`);
+      await expect(rig.open()).rejects.toThrow(`Cannot find package '${name}'`);
+    });
+  }
+
   /** Runs `use` in the Worker, which catches what it throws; the trial fails all the same. */
   async function failure(use: string, more: object = {}): Promise<string> {
     const rig = rigFor(

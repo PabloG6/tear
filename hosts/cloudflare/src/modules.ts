@@ -3,7 +3,6 @@
  * Every other name workerd exports is a placeholder: it can be imported, and using it fails the trial.
  */
 
-import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import { forgetAppModules, loadedModules } from "@tear/host/system";
@@ -93,8 +92,8 @@ const NAME = "cloudflare:workers";
 const moduleCache = createRequire(import.meta.url).cache as Record<string, unknown>;
 /** Makes the copy for the isolate that loads next. Unset until `cloudflare:workers` is registered. */
 let makeCopy: (() => Record<string, unknown>) | undefined;
-/** Whether anything in this process has imported tear's. */
-let imported = false;
+/** The files that have imported tear's since packages were last loaded again. */
+const importers = new Set<string>();
 /** The Workers whose project has a `cloudflare:workers` of its own. */
 const withOwn = new Set<string>();
 
@@ -119,11 +118,15 @@ export async function registerModule(main: string): Promise<void> {
   makeCopy = () => ({});
   Bun.plugin({
     name: "tear-cloudflare-workers",
-    setup: (build) =>
-      void build.module(NAME, () => {
-        imported = true;
-        return { exports: makeCopy!(), loader: "object" };
-      }),
+    setup: (build) => {
+      // Not `build.module`, which doesn't say who imports it.
+      const workers = { filter: /^workers$/, namespace: "cloudflare" };
+      build.onResolve(workers, ({ importer }) => {
+        importers.add(importer);
+        return { path: "workers", namespace: "cloudflare" };
+      });
+      build.onLoad(workers, () => ({ exports: makeCopy!(), loader: "object" }));
+    },
   });
 }
 
@@ -134,27 +137,24 @@ export function serveModule(make: () => Record<string, unknown>, late = false): 
   delete moduleCache[NAME];
 }
 
-/** The package files that trials have loaded and that are still loaded. */
+/** The package files that trials have loaded. Never emptied: another open trial may load one again. */
 const packageFiles = new Set<string>();
-/** Whether a package's file names `cloudflare:workers`, by path. */
-const namesIt = new Map<string, boolean>();
 
 /**
  * Forgets the app's files that were loaded since `before`. Packages stay loaded, unless one of them
- * uses `cloudflare:workers`: it keeps the classes it got, so all of them are loaded again, also
+ * imported `cloudflare:workers`: it keeps the classes it got, so all of them are loaded again, also
  * those from earlier trials, which may have got it from a file they loaded late.
  */
 export function forgetApp(before: Set<string>): void {
-  for (const path of loadedModules()) if (!before.has(path) && path.includes("/node_modules/")) packageFiles.add(path);
-  const usesIt = (path: string): boolean => {
-    let names = namesIt.get(path);
-    if (names === undefined) namesIt.set(path, (names = existsSync(path) && readFileSync(path, "utf8").includes(NAME)));
-    return names;
-  };
-  const packages = imported && [...packageFiles].some(usesIt);
+  for (const path of loadedModules()) {
+    // A Worker's own file can be in a package. Each isolate loads it again anyway.
+    if (!before.has(path) && path.includes("/node_modules/") && !path.includes("?tear-isolate=")) packageFiles.add(path);
+  }
+  // A file imported as `./room.js?v=2` is loaded under that path, but is the importer without the query.
+  const packages = [...packageFiles].some((path) => importers.has(path.split("?")[0]!));
   if (packages) {
     for (const path of packageFiles) before.delete(path);
-    packageFiles.clear();
+    importers.clear();
   }
   forgetAppModules(before, packages);
 }
