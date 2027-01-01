@@ -148,15 +148,15 @@ export interface WireOptions {
   readonly upgrade?: (conn: string, to: string, res: Response) => boolean;
   /** An outbound `ws-open` was accepted: the WebSocket end the caller's response carries. */
   readonly accepted?: (conn: string, to: string, protocol: string | null) => TearWebSocket;
-  /** The first outbound connection's number (default 1): a replacement goes on from the wire it replaces. */
-  readonly startConn?: number;
+  /** The node's closed wire this one replaces: its numbers go on, and its connections stay closed. */
+  readonly replaces?: Wire;
 }
 
 export class Wire {
   readonly node: string;
   private readonly origins: ReadonlyArray<readonly [string, string]>;
   private readonly send: (message: Message) => void;
-  private readonly opts: WireOptions;
+  private readonly opts: Omit<WireOptions, "replaces">;
   private readonly outbound = new Map<string, Outbound>();
   /** Outbound WebSockets the peer accepted: the end the caller holds, by connection. */
   private readonly sockets = new Map<string, { to: string; end: TearWebSocket }>();
@@ -166,19 +166,23 @@ export class Wire {
   private readonly local = new Set<Promise<unknown>>();
   /** Requests received on this node's inbound connections; forwarding one carries `cf`. */
   private readonly inboundRequests = new WeakSet<Request>();
-  /** The next outbound connection's number. */
-  nextConn: number;
+  private nextConn: number;
   private dead = false;
-  /** Outbound connections this node closed (answered, aborted): crossing messages on them are dropped. */
-  readonly closed = new Set<string>();
+  /** Connections this node closed (answered, aborted, its own WebSockets): crossing messages on them are dropped. */
+  private readonly closed: Set<string>;
   /** Traffic outside the system, reported when the request ends. */
   readonly failures: SystemFailure[] = [];
 
   constructor(opts: WireOptions) {
     this.node = opts.node;
     this.send = opts.send;
-    this.opts = opts;
-    this.nextConn = opts.startConn ?? 1;
+    // Not kept: each wire would hold on to all those before it.
+    const { replaces, ...rest } = opts;
+    this.opts = rest;
+    // Late messages on the replaced wire's connections may still come: a number used again would name
+    // one of them, here or at a peer still closing it.
+    this.nextConn = replaces?.nextConn ?? 1;
+    this.closed = replaces?.closed ?? new Set();
     this.origins = Object.entries(opts.urls).flatMap(([name, url]) => {
       try {
         return [[new URL(url).origin, name] as const];
