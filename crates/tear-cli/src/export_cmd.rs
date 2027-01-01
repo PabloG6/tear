@@ -3,7 +3,10 @@
 //! regression test that replays the recorded actions through the test itself.
 
 use crate::file_safety::{atomic_write, resolve_path_identity};
-use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
+use crate::output::{
+    shell_flag_word, shell_word, shell_word_posix, CliError, CliResult, GlobalFlags, Outcome,
+    Verdict,
+};
 use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -689,12 +692,12 @@ pub(crate) fn reject_host_target(command: &str, args: &[String]) -> CliResult<()
     let target = if args[i] == "--host" {
         args.get(i + 1).map_or_else(
             || "--host <cmd>".to_owned(),
-            |cmd| format!("--host {}", shell_word(cmd)),
+            |cmd| shell_flag_word("--host", cmd),
         )
     } else {
-        format!(
-            "--host {}",
-            shell_word(args[i].strip_prefix("--host=").unwrap_or_default())
+        shell_flag_word(
+            "--host",
+            args[i].strip_prefix("--host=").unwrap_or_default(),
         )
     };
     Err(CliError::new(unsupported_target_message(
@@ -1431,17 +1434,19 @@ fn build_export_comment(
     test_id: &str,
     include_test: bool,
 ) -> String {
+    // Generated test comments are checked into git and compared byte-for-byte by
+    // `tear export --pins --check`, so they always use POSIX quoting regardless of host OS.
     let mut parts = vec![
         "tear".to_owned(),
         "export".to_owned(),
-        shell_word(display_file),
+        shell_word_posix(display_file),
     ];
     if include_test {
-        parts.push(shell_word(test_id));
+        parts.push(shell_word_posix(test_id));
     }
     if let Some(ref bn) = opts.bug_name {
         parts.push("--bug-name".to_owned());
-        parts.push(shell_word(bn));
+        parts.push(shell_word_posix(bn));
     } else if opts.plant_bug {
         parts.push("--plant-bug".to_owned());
     }
@@ -1449,14 +1454,14 @@ fn build_export_comment(
         parts.push("--include-bug".to_owned());
     }
     parts.push("--replay".to_owned());
-    parts.push(shell_word(&opts.token));
+    parts.push(shell_word_posix(&opts.token));
     if opts.runner != Runner::Vitest {
         parts.push("--runner".to_owned());
         parts.push(opts.runner.as_str().to_owned());
     }
     if let Some(ref title) = opts.name {
         parts.push("--name".to_owned());
-        parts.push(shell_word(title));
+        parts.push(shell_word_posix(title));
     }
     if opts.rounds {
         parts.push("--concurrency".to_owned());
@@ -1466,7 +1471,7 @@ fn build_export_comment(
     }
     if !opts.conditions.is_empty() {
         parts.push("--conditions".to_owned());
-        parts.push(shell_word(&opts.conditions.join(",")));
+        parts.push(shell_word_posix(&opts.conditions.join(",")));
     }
     sanitize_line_comment(&parts.join(" "))
 }
@@ -1477,18 +1482,19 @@ fn build_debug_comment(
     test_id: &str,
     include_test: bool,
 ) -> String {
+    // Generated test comments must stay byte-identical across operating systems.
     let mut parts = vec![
         "tear".to_owned(),
         "test".to_owned(),
-        shell_word(display_file),
+        shell_word_posix(display_file),
     ];
     if include_test {
         parts.push("--test".to_owned());
-        parts.push(shell_word(test_id));
+        parts.push(shell_word_posix(test_id));
     }
     if let Some(ref bn) = opts.bug_name {
         parts.push("--bug-name".to_owned());
-        parts.push(shell_word(bn));
+        parts.push(shell_word_posix(bn));
     } else if opts.plant_bug {
         parts.push("--plant-bug".to_owned());
     }
@@ -1500,10 +1506,10 @@ fn build_debug_comment(
     }
     if !opts.conditions.is_empty() {
         parts.push("--conditions".to_owned());
-        parts.push(shell_word(&opts.conditions.join(",")));
+        parts.push(shell_word_posix(&opts.conditions.join(",")));
     }
     parts.push("--replay".to_owned());
-    parts.push(shell_word(&opts.token));
+    parts.push(shell_word_posix(&opts.token));
     sanitize_line_comment(&parts.join(" "))
 }
 
@@ -3257,5 +3263,50 @@ mod tests {
         );
         assert!(code.contains("dst.configure({ seed: 42n });"), "{code}");
         assert!(code.contains("await h.act({ op: \"Ping\" });"), "{code}");
+    }
+
+    #[test]
+    fn export_and_debug_comments_always_use_posix_quoting() {
+        let opts = ExportOpts {
+            file: PathBuf::from("dir/it's.tear.ts"),
+            display_file: None,
+            test: Some("id '1' \u{2019}".to_owned()),
+            token: "tpbt1_tok".to_owned(),
+            runner: Runner::Vitest,
+            name: Some("title 'a' \u{2018}b\u{2019}".to_owned()),
+            plant_bug: true,
+            bug_name: Some("it's \u{2019}bad".to_owned()),
+            bug_flags_from_cli: true,
+            include_bug: false,
+            rounds: false,
+            round_max_len: None,
+            conditions: vec!["@org/source".to_owned(), "dev".to_owned()],
+            no_build: false,
+            prepare_component: false,
+            recording: None,
+        };
+        assert_eq!(
+            build_export_comment(&opts, "dir/it's.tear.ts", "id '1' \u{2019}", true),
+            "tear export 'dir/it'\\''s.tear.ts' 'id '\\''1'\\'' \u{2019}' --bug-name 'it'\\''s \u{2019}bad' --replay tpbt1_tok --name 'title '\\''a'\\'' \u{2018}b\u{2019}' --conditions @org/source,dev"
+        );
+        assert_eq!(
+            build_debug_comment(&opts, "dir/it's.tear.ts", "id '1' \u{2019}", true),
+            "tear test 'dir/it'\\''s.tear.ts' --test 'id '\\''1'\\'' \u{2019}' --bug-name 'it'\\''s \u{2019}bad' --conditions @org/source,dev --replay tpbt1_tok"
+        );
+
+        let stop_opts = ExportOpts {
+            bug_name: Some("--%".to_owned()),
+            name: None,
+            conditions: vec![],
+            ..opts
+        };
+        assert_eq!(
+            build_export_comment(&stop_opts, "app.tear.ts", "--%", true),
+            "tear export app.tear.ts --% --bug-name --% --replay tpbt1_tok"
+        );
+        assert_eq!(
+            build_debug_comment(&stop_opts, "app.tear.ts", "--%", true),
+            "tear test app.tear.ts --test --% --bug-name --% --replay tpbt1_tok"
+        );
     }
 }
