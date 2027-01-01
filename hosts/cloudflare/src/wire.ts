@@ -10,7 +10,7 @@
 import { harmlessRejections, isHarmlessRejection } from "@tear/host/builtins";
 import { SystemFailure, handshakeHeaders, headerMapOf, headerOf, protocolsOf, raw, webHeaders } from "@tear/host/system";
 import type { Body, Message, WireMessage } from "@tear/host/system";
-import { PlatformResponse, type TearWebSocket } from "./websocket.ts";
+import { PlatformResponse, type TearWebSocket, webSocketOf } from "./websocket.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
@@ -148,6 +148,8 @@ export interface WireOptions {
   readonly upgrade?: (conn: string, to: string, res: Response) => boolean;
   /** An outbound `ws-open` was accepted: the WebSocket end the caller's response carries. */
   readonly accepted?: (conn: string, to: string, protocol: string | null) => TearWebSocket;
+  /** The first outbound connection's number (default 1): a replacement goes on from the wire it replaces. */
+  readonly startConn?: number;
 }
 
 export class Wire {
@@ -164,10 +166,11 @@ export class Wire {
   private readonly local = new Set<Promise<unknown>>();
   /** Requests received on this node's inbound connections; forwarding one carries `cf`. */
   private readonly inboundRequests = new WeakSet<Request>();
-  private nextConn = 1;
+  /** The next outbound connection's number. */
+  nextConn: number;
   private dead = false;
   /** Outbound connections this node closed (answered, aborted): crossing messages on them are dropped. */
-  private readonly closed = new Set<string>();
+  readonly closed = new Set<string>();
   /** Traffic outside the system, reported when the request ends. */
   readonly failures: SystemFailure[] = [];
 
@@ -175,6 +178,7 @@ export class Wire {
     this.node = opts.node;
     this.send = opts.send;
     this.opts = opts;
+    this.nextConn = opts.startConn ?? 1;
     this.origins = Object.entries(opts.urls).flatMap(([name, url]) => {
       try {
         return [[new URL(url).origin, name] as const];
@@ -200,6 +204,11 @@ export class Wire {
     let n = 0;
     for (const out of this.outbound.values()) if (out.state === "streaming") n += 1;
     return n;
+  }
+
+  /** Whether the node holds a WebSocket it opened to a peer. */
+  get holdsSockets(): boolean {
+    return this.sockets.size > 0;
   }
 
   /** Inbound connections not closed yet (awaiting a response or streaming one). */
@@ -600,7 +609,11 @@ export class Wire {
           this.closeInbound(inb);
           return;
         }
-        this.respondError(conn, new Error("a 101 response needs a WebSocket the platform accepted (ctx.acceptWebSocket, or a stub's)"));
+        const err = new Error("a 101 response needs a WebSocket the platform accepted (accept(), ctx.acceptWebSocket, or a stub's)");
+        // A client sees a refused upgrade only as a 1006, so the trial fails with the reason. A 101
+        // with no WebSocket is the app's own error, a 500 on workerd too.
+        if (webSocketOf(res) !== null) this.failures.push(new SystemFailure("defect", err.message));
+        this.respondError(conn, err);
         return;
       }
       headers = headerMapOf(res.headers);
@@ -866,6 +879,7 @@ export class Wire {
       }
     }
     if (reset) for (const [conn, sock] of this.sockets) this.send({ conn, from: this.node, to: sock.to, kind: "ws-close", code: 1006, reason });
+    for (const conn of [...this.sockets.keys(), ...this.outbound.keys()]) this.closed.add(conn);
     this.sockets.clear();
     this.inbound.clear();
     this.outbound.clear();
