@@ -107,6 +107,13 @@ export interface HostScheduler {
   beginStep?(): void;
   /** Starts a request; `continuation` is true for a later request of the same step (its turn). */
   begin(schedule: Schedule | undefined, continuation?: boolean): void;
+  /**
+   * How many of a concurrent round's acts can still call this scheduler: those of the hosts that
+   * use it before the first act, then one fewer each time an act ends. Optional: only a scheduler
+   * that waits for a round's calls to start them together needs it, since the schedule's `calls`
+   * counts the actions of every host.
+   */
+  expectCalls?(calls: number): void;
   log(): ScheduleLog;
   /** Cheap scheduling progress counters; defaults to reading `log()` when absent. */
   progress?(): SchedulerProgress;
@@ -2249,6 +2256,21 @@ export class LocalTrial {
         if (group === undefined) groups.set(send.host, [{ action: send.action, sent: send.sent }]);
         else group.push({ action: send.action, sent: send.sent });
       }
+      // Counted per scheduler, since two hosts may share one.
+      const unfinished = new Map<HostScheduler, number>();
+      for (const [name, batch] of groups) {
+        for (const scheduler of this.byName.get(name)!.schedulers) {
+          unfinished.set(scheduler, (unfinished.get(scheduler) ?? 0) + batch.length);
+        }
+      }
+      for (const [scheduler, calls] of unfinished) scheduler.expectCalls?.(calls);
+      const ended = (name: string, acts: number) => {
+        for (const scheduler of this.byName.get(name)!.schedulers) {
+          const calls = unfinished.get(scheduler)! - acts;
+          unfinished.set(scheduler, calls);
+          scheduler.expectCalls?.(calls);
+        }
+      };
       await Promise.all(
         [...groups].map(async ([name, batch]) => {
           if (this.closed) return;
@@ -2259,6 +2281,7 @@ export class LocalTrial {
             if (!Array.isArray(values) || values.length !== batch.length) {
               throw new Failed("defect", 'host "' + name + '" round() must return one reply for each of its ' + batch.length + " action(s)");
             }
+            ended(name, batch.length);
             for (const [i, item] of batch.entries()) replies.push({ sent: item.sent, reply: values[i] });
           } else {
             const done = await this.executor.run(
@@ -2270,6 +2293,7 @@ export class LocalTrial {
                     if (this.closed) return;
                     const reply = await entry.host.act(entry.app, item.action, entry.ctx);
                     if (this.closed) return;
+                    ended(name, 1);
                     out.push({ sent: item.sent, reply: wireValue(reply) });
                   }),
                 );
