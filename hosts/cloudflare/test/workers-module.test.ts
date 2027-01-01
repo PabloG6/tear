@@ -45,7 +45,11 @@ function rigFor(source: string, more: object = {}, runtime: CloudflareOptions["r
 
 async function get(rig: Rig, path: string): Promise<string> {
   const c = rig.send(path, "GET");
-  for (const r of await rig.run()) if (!r.ok) throw new Error(r.error.message);
+  // A handler's `import()` reads files, which takes real time the host can't see: settle until it's done.
+  for (let i = 0; rig.response(c) === null && i < 1000; i++) {
+    for (const r of await rig.run()) if (!r.ok) throw new Error(r.error.message);
+    for (const node of new Set(["worker", ...rig.nodes])) await rig.settle(node);
+  }
   return rig.response(c)!.text;
 }
 
@@ -748,7 +752,10 @@ test("a package is loaded again after two trials that were open at once, too", (
       const [a, b] = [1, 2].map(() => new Rig(cloudflare({ wrangler: new URL("./wrangler.json", import.meta.url) })));
       const ask = async (rig) => {
         const c = rig.send("/", "GET");
-        await rig.run();
+        for (let i = 0; rig.response(c) === null && i < 1000; i++) {
+          await rig.run();
+          await rig.settle("worker");
+        }
         console.log(rig.response(c).text);
       };
       await a.open();
