@@ -232,8 +232,16 @@ export function takeOp(o: Pick<GatedObject, "ops">): Op | undefined {
   return at < 0 ? undefined : o.ops.splice(at, 1)[0];
 }
 
-/** What lets messages of turns that ended out: a body's first `read`, a `sync()`, or a `broken` key. */
-export type LetOut = "read" | "sync" | "broken";
+/**
+ * What lets messages of turns that ended out: a body's first `read`, a `sync()`, or a `broken` key.
+ * The end of a `transaction` with no commit to wait for lets any WebSocket message out.
+ */
+export type LetOut = "read" | "sync" | "broken" | "transaction";
+
+/** A `transaction()`. `commitId` is its commit's write id: 0 until it commits, `Infinity` if it can't. */
+export interface Committing {
+  readonly commitId: number;
+}
 
 /** The parts of a platform-side object the state reads. */
 export interface GatedObject {
@@ -249,7 +257,7 @@ export interface GatedObject {
   readonly hasAlarm: () => boolean;
   readonly ops: Op[];
   /** `alarmChanged`: the open transaction changed the alarm, which it may still undo. */
-  readonly tx: { owner: object | null; waiters: Array<() => void>; alarmChanged: boolean };
+  readonly tx: { owner: Committing | null; waiters: Array<() => void>; alarmChanged: boolean };
   readonly turn: Turn;
   /** Set to reset the object once its code is quiet. */
   failed: { readonly err: unknown } | null;
@@ -268,7 +276,8 @@ function msOf(t: number | Date): number {
 }
 
 /** The asynchronous storage API over the object's file, gated. */
-export class GatedStorage implements DurableObjectStorage {
+export class GatedStorage implements DurableObjectStorage, Committing {
+  commitId = 0;
   private rolledBack = false;
   /** A transaction's: whether one of its operations wrote. */
   private wrote = false;
@@ -490,6 +499,7 @@ export class GatedStorage implements DurableObjectStorage {
         if (o.generation === this.gen && db.inTransaction && !parent.rolledBack) {
           db.run(`release savepoint ${sp}`);
         }
+        if (o.generation === this.gen) o.letOut("transaction");
         return res;
       } catch (err) {
         if (o.generation === this.gen) {
@@ -499,6 +509,7 @@ export class GatedStorage implements DurableObjectStorage {
             db.run(`release savepoint ${sp}`);
             o.tx.alarmChanged = alarmChanged;
           }
+          o.letOut("transaction");
         }
         throw err;
       }
@@ -539,6 +550,7 @@ export class GatedStorage implements DurableObjectStorage {
     const release = () => {
       o.gate.transactions -= 1;
       o.tx.owner = null;
+      o.letOut("transaction");
       for (const wake of o.tx.waiters.splice(0)) wake();
     };
     let out: T;
@@ -550,6 +562,7 @@ export class GatedStorage implements DurableObjectStorage {
         while (o.ops.length > 0) o.ops.shift()!();
         if (db.inTransaction) db.run("rollback");
         else if (!txn.rolledBack) {
+          txn.commitId = Infinity;
           o.failed ??= { err: new Error("internal error") };
           await this.barrier();
         }
@@ -569,7 +582,7 @@ export class GatedStorage implements DurableObjectStorage {
       return out;
     }
     const gen = this.gen;
-    const commitId = ++o.writes.issued;
+    const commitId = txn.commitId = ++o.writes.issued;
     o.gate.storage += 1;
     o.gate.transactions -= 1;
     o.ops.push(() => {

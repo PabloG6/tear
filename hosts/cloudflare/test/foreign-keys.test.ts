@@ -570,7 +570,7 @@ describe("storage.transaction()", () => {
   });
 
   test("keeps a request its callback sent from leaving, unless the callback waited for it", async () => {
-    for (const name of ["transaction-pays", "transaction-pays-then-put", "transaction-other-pays"]) expect(await get(name)).toEqual([500, "internal error"]);
+    for (const name of ["transaction-pays", "transaction-nested-pays", "transaction-pays-then-put", "transaction-other-pays"]) expect(await get(name)).toEqual([500, "internal error"]);
     expect(rig.payments).toEqual([]);
     expect(await get("transaction-pays-then-sync")).toEqual([500, "internal error"]);
     expect(rig.payments.splice(0).map((m) => m.kind)).toEqual(["request", "reset"]);
@@ -607,7 +607,7 @@ describe("storage.transaction()", () => {
 describe("a WebSocket's message", () => {
   const LOST = "close:1006:Connection ended";
   for (const object of ["a", "plain"]) {
-    test(`leaves if the object fails after it, but not if it aborts at once (${object})`, async () => {
+    test(`leaves if the object fails after it, but not if it aborts at once or its transaction can't commit (${object})`, async () => {
       for (const [name, got] of Object.entries({
         "send-bcw": ["sent", LOST],
         "send-abort": [LOST],
@@ -615,7 +615,25 @@ describe("a WebSocket's message", () => {
         "send-bcw-abort": ["sent", LOST],
         "close-abort": [LOST],
         "close-sleep-abort": ["close:4001:bye"],
-        ...(object === "a" ? { "late-send": [LOST], "send-late": ["sent", LOST], "send-transaction": [LOST], "close-late": ["close:4001:bye"] } : {}),
+        "in-nested-abort": ["sent", LOST],
+        "in-read-abort": ["sent", LOST],
+        "in-throws-abort": ["sent", LOST],
+        "in-rollback-abort": ["sent", LOST],
+        ...(object === "a"
+          ? {
+              "late-send": [LOST],
+              "send-late": ["sent", LOST],
+              "send-transaction": [LOST],
+              "close-late": ["close:4001:bye"],
+              "in-late": [LOST],
+              "in-then-late": [LOST],
+              "in-close-late": [LOST],
+              "in-insert-or-rollback": [LOST],
+              "in-sleep-late": ["sent", LOST],
+              "in-nested-late": ["sent", LOST],
+              "in-nested-throws-late": ["sent", LOST],
+            }
+          : {}),
       })) {
         const conn = rig.wsOpen(`/socket?object=${object}`);
         await rig.run();

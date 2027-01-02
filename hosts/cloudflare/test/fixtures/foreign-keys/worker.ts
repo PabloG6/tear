@@ -152,6 +152,18 @@ const FRAMES: Record<string, (o: Rooms, ws: WebSocket) => unknown> = {
   "send-bcw-abort": (o, ws) => (ws.send("sent"), o.state.blockConcurrencyWhile(async () => o.state.abort("mine"))),
   // Sent once the callback returned, before its commit.
   "send-transaction": (o, ws) => o.storage.transaction(async () => { o.sql(LATE); void ticks().then(() => ws.send("sent")); }),
+  // Sent inside the callback.
+  "in-late": (o, ws) => o.storage.transaction(async () => (o.sql(LATE), ws.send("sent"))),
+  "in-then-late": (o, ws) => o.storage.transaction(async () => (ws.send("sent"), o.sql(LATE))),
+  "in-close-late": (o, ws) => o.storage.transaction(async () => (o.sql(LATE), ws.close(4001, "bye"))),
+  "in-sleep-late": (o, ws) => o.storage.transaction(async () => (ws.send("sent"), await sleep(1), o.sql(LATE))),
+  "in-insert-or-rollback": (o, ws) => o.storage.transaction(async () => (ws.send("sent"), o.sql("insert or rollback into room values (1)"))).catch(() => {}),
+  "in-nested-late": (o, ws) => o.storage.transaction(async () => (await o.storage.transaction(async () => ws.send("sent")), o.sql(LATE), ws.send("lost"))),
+  "in-nested-throws-late": (o, ws) => o.storage.transaction(async () => (await o.storage.transaction(async () => (ws.send("sent"), mine())).catch(() => {}), o.sql(LATE))),
+  "in-nested-abort": (o, ws) => o.storage.transaction(async () => (await o.storage.transaction(async () => ws.send("sent")), o.state.abort("mine"))),
+  "in-read-abort": async (o, ws) => (await o.storage.transaction(async () => ws.send("sent")), o.state.abort("mine")),
+  "in-throws-abort": async (o, ws) => (await o.storage.transaction(async () => (ws.send("sent"), mine())).catch(() => {}), o.state.abort("mine")),
+  "in-rollback-abort": async (o, ws) => (await o.storage.transaction(async (txn) => (ws.send("sent"), txn.rollback())), o.state.abort("mine")),
   "close-late": (o, ws) => (ws.close(4001, "bye"), o.sql(LATE)),
   "close-abort": (o, ws) => (ws.close(4001, "bye"), o.state.abort("mine")),
   "close-sleep-abort": async (o, ws) => (ws.close(4001, "bye"), await sleep(1), o.state.abort("mine")),
@@ -353,6 +365,7 @@ const CASES: Record<string, Case> = {
   "transaction-then-pay": async (o) => (await o.storage.transaction(async () => o.sql(LATE)), await fetch(`${o.env.PAYMENTS_URL}/charge`)),
   "transaction-pays-late": (o) => o.storage.transaction(async () => { o.sql(LATE); void ticks().then(() => pay(o)); }),
   "transaction-pays": (o) => o.storage.transaction(async () => (o.sql(LATE), void pay(o))),
+  "transaction-nested-pays": (o) => o.storage.transaction(async () => (await o.storage.transaction(async () => void pay(o)), o.sql(LATE))),
   "transaction-pays-then-put": (o) => o.storage.transaction(async () => (o.sql(LATE), void pay(o), await o.storage.put("k", 1))),
   // Other code's request, sent while the transaction waits for a timer. `sync()` doesn't let it out then.
   "transaction-other-pays": async (o) => {

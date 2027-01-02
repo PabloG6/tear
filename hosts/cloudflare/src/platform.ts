@@ -86,6 +86,7 @@ import { encodeStructured } from "./codec.ts";
 import { ShmSlots } from "./shm.ts";
 import type { SqlEnv } from "./sql.ts";
 import {
+  type Committing,
   type DurableObjectId,
   type DurableObjectNamespace,
   type DurableObjectState,
@@ -300,7 +301,7 @@ interface DoNode extends SocketOwner {
   readonly gate: InputGate;
   ops: Op[];
   io: IoItem[];
-  tx: { owner: object | null; waiters: Array<() => void>; alarmChanged: boolean };
+  tx: { owner: Committing | null; waiters: Array<() => void>; alarmChanged: boolean };
   turn: Turn;
   readonly writes: WriteLog;
   /** Write ids dropped unconfirmed by a reset (for the output-gate check). */
@@ -308,9 +309,10 @@ interface DoNode extends SocketOwner {
   /**
    * Messages the output gate holds: each waits for write `w`, and if `untilQuiet`, for the object's
    * code to wait. `turns`: how many turns ended since it was sent. `behind`: a reply sent while a
-   * callback ran, which it waits for.
+   * callback ran, which it waits for. `txn`: the `transaction()` it was sent in, whose commit it
+   * waits for too.
    */
-  held: { readonly m: Message; readonly w: number; readonly reply: boolean; readonly failed: boolean; readonly untilQuiet: boolean; readonly rpc: boolean; readonly behind: boolean; turns: number }[];
+  held: { readonly m: Message; readonly w: number; readonly reply: boolean; readonly failed: boolean; readonly untilQuiet: boolean; readonly rpc: boolean; readonly behind: boolean; readonly txn: Committing | null; turns: number }[];
   /** Connections of RPC calls the object hasn't answered. */
   readonly calls: Set<string>;
   kick: () => void;
@@ -1345,7 +1347,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     // The code that runs on can still fail the object, or what it wrote: until it waits, nothing leaves.
     const untilQuiet = reply || failed || rpc || (gated && m.kind !== "reset");
     // What follows a held reply, such as its body, waits with it.
-    if (untilQuiet || (gated && pending > 0) || d.held.some((h) => h.m.conn === m.conn)) d.held.push({ m, w: pending, reply, failed, untilQuiet, rpc, behind: reply && inCallback(d.gate), turns: 0 });
+    if (untilQuiet || (gated && pending > 0) || d.held.some((h) => h.m.conn === m.conn)) d.held.push({ m, w: pending, reply, failed, untilQuiet, rpc, behind: reply && inCallback(d.gate), txn: d.tx.owner, turns: 0 });
     else t.out.push(m);
   }
 
@@ -1358,7 +1360,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const held = d.held.splice(0);
     for (const h of held) {
       const blocked = h.behind ? inCallback(d.gate) : h.reply && d.gate.blocks > 0 && !(h.w > 0 && h.turns > 1);
-      if (h.w <= d.writes.confirmed && !blocked && (!h.untilQuiet || this.leaves(d, h, state)) && !waiting.has(h.m.conn)) t.out.push(h.m);
+      if (Math.max(h.w, h.txn?.commitId ?? 0) <= d.writes.confirmed && !blocked && (!h.untilQuiet || this.leaves(d, h, state)) && !waiting.has(h.m.conn)) t.out.push(h.m);
       else {
         d.held.push(h);
         waiting.add(h.m.conn);
@@ -1375,7 +1377,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (state === "quiet") return true;
     const socket = h.m.kind === "ws-message" || h.m.kind === "ws-close";
     const answer = (h.failed || (h.rpc && d.store.foreignKeys)) && h.w === 0;
-    if (state === "failed") return socket;
+    if (state === "failed" || state === "transaction") return socket;
     if (h.turns === 0) return false;
     if (socket || answer) return true;
     // An abort right after a `sync()` still catches the reply to a `fetch`.
