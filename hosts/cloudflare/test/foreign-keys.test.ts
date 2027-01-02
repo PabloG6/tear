@@ -243,6 +243,11 @@ describe("pragma defer_foreign_keys", () => {
       expect(await get(`pragma-${name}`)).toEqual([500, FAILED]);
     });
   }
+
+  test("stays on if it's run again after a read is over, and that is read again", async () => {
+    expect(await get("pragma-after-rows")).toEqual([200, "[[],[],[]]"]);
+    expect(await rows()).toEqual({ ...MADE, room: [1, 2, 9], seat: [1, 9] });
+  });
 });
 
 describe("the end of the turn", () => {
@@ -523,6 +528,34 @@ describe("blockConcurrencyWhile", () => {
     });
   }
 
+  for (const object of ["a", "plain"]) {
+    test(`leaves nothing of a WebSocket the reset drops, with a transaction open or not (object ${object})`, async () => {
+      const left = async () => {
+        await rig.timers(`do:Rooms/${object}`, (rig.T += 20n * MS));
+        await rig.run();
+        return get(`socket-rows?object=${object}`);
+      };
+      for (const name of ["socket-bcw-syncs", "socket-bcw-aborts", "socket-transaction-aborts"]) {
+        rig.wsOpen(`/${name}?object=${object}`);
+        await rig.run();
+        expect([name, ...(await left())]).toEqual([name, 200, "[]"]);
+      }
+      // One whose peer's close waits at the gate.
+      const conn = rig.wsOpen(`/socket?object=${object}`);
+      await rig.run();
+      rig.send(`/reply-transaction-aborts?object=${object}`, "GET");
+      await rig.run();
+      rig.wsClose(conn, 1000, "bye");
+      await rig.run();
+      expect(await left()).toEqual([200, "[]"]);
+      // One that stays as the object is evicted keeps its own.
+      rig.wsOpen(`/socket?object=${object}`);
+      await rig.run();
+      await rig.evict(`do:Rooms/${object}`);
+      expect(JSON.parse((await left())[1])).toHaveLength(1);
+    });
+  }
+
   test("keeps what was written before it if its callback breaks a key", async () => {
     expect(await get("late-in-bcw")).toEqual([500, RESET]);
     expect(await rows()).toEqual({ ...MADE, same: false, k: 1 });
@@ -551,6 +584,7 @@ describe("storage.transaction()", () => {
     await start({ outputGate: false });
     await get("transaction-pays");
     expect(rig.payments.map((m) => m.kind)).toEqual(["request", "reset"]);
+    await expect(get("transaction-pays-late")).rejects.toThrow("output-gate violation: do:Rooms/a sent a request");
   });
 
   test("keeps a request sent once it returned from leaving", async () => {
@@ -581,7 +615,7 @@ describe("a WebSocket's message", () => {
         "send-bcw-abort": ["sent", LOST],
         "close-abort": [LOST],
         "close-sleep-abort": ["close:4001:bye"],
-        ...(object === "a" ? { "late-send": [LOST], "send-late": ["sent", LOST], "close-late": ["close:4001:bye"] } : {}),
+        ...(object === "a" ? { "late-send": [LOST], "send-late": ["sent", LOST], "send-transaction": [LOST], "close-late": ["close:4001:bye"] } : {}),
       })) {
         const conn = rig.wsOpen(`/socket?object=${object}`);
         await rig.run();

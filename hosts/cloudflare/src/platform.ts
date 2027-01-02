@@ -1080,7 +1080,6 @@ export class CloudflarePlatform implements PlatformAdapter {
           t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
         }
         d.sockets.delete(ev.conn);
-        d.store.removeSocket(ev.conn);
       }
     }
     d.inbox = [];
@@ -1093,6 +1092,8 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.wire = this.newWire(t, d.name);
     if (d.store.db.inTransaction) d.store.db.run("rollback");
     d.store.enforceForeignKeys();
+    // Only now: the rollback would bring back the rows of the sockets dropped above.
+    for (const { conn } of d.store.sockets()) if (!d.sockets.has(conn)) d.store.removeSocket(conn);
     d.gate.storage = 0;
     d.gate.blocks = 0;
     d.gate.transactions = 0;

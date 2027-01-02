@@ -581,6 +581,7 @@ export class GatedStorage implements DurableObjectStorage {
       } catch {
         // The reset undoes it. workerd doesn't tell the app why.
         o.failed ??= { err: new Error("internal error") };
+        return;
       }
       o.writes.confirmed = commitId;
     });
@@ -772,7 +773,7 @@ function cursor<Row>({ rows, rawRows, columnNames, rowsRead, rowsWritten }: SqlR
   const take = (n = 1) => {
     const from = at;
     at += n;
-    if (at === rows.length) onEnd?.();
+    if (n > 0 && at === rows.length) onEnd?.();
     return from;
   };
   return {

@@ -150,6 +150,8 @@ const FRAMES: Record<string, (o: Rooms, ws: WebSocket) => unknown> = {
   "send-abort": (o, ws) => (ws.send("sent"), o.state.abort("mine")),
   "send-sync-abort": async (o, ws) => (ws.send("sent"), await o.storage.sync(), o.state.abort("mine")),
   "send-bcw-abort": (o, ws) => (ws.send("sent"), o.state.blockConcurrencyWhile(async () => o.state.abort("mine"))),
+  // Sent once the callback returned, before its commit.
+  "send-transaction": (o, ws) => o.storage.transaction(async () => { o.sql(LATE); void ticks().then(() => ws.send("sent")); }),
   "close-late": (o, ws) => (ws.close(4001, "bye"), o.sql(LATE)),
   "close-abort": (o, ws) => (ws.close(4001, "bye"), o.state.abort("mine")),
   "close-sleep-abort": async (o, ws) => (ws.close(4001, "bye"), await sleep(1), o.state.abort("mine")),
@@ -335,11 +337,21 @@ const CASES: Record<string, Case> = {
   "pragma-then-with": (o) => [o.sql("pragma defer_foreign_keys = on"), o.sql("with r as (select * from room) select * from r"), o.sql("insert into seat values (9)")],
   "late-with": (o) => o.sql("with r as (select 9 as id) insert into late select id from r"),
   "pragma-then-values": (o) => [o.sql("pragma defer_foreign_keys = on"), o.sql("values (1)"), o.sql("explain select 1"), o.sql("insert into seat values (9)"), o.sql(ROOM)],
+  // The pragma is run again once the cursor is done, which is then read again.
+  "pragma-after-rows": (o) => {
+    o.sql("pragma defer_foreign_keys = on");
+    const done = o.storage.sql.exec("select * from room");
+    done.toArray();
+    o.sql("pragma defer_foreign_keys = on");
+    return [done.toArray(), o.sql("insert into seat values (9)"), o.sql(ROOM)];
+  },
+  "socket-rows": (o) => o.sql("select conn from _tear_ws"),
   "pragma-then-rows": (o) => [o.sql("pragma defer_foreign_keys = on"), o.sql("select * from room"), o.sql("insert into seat values (9)")],
   "pragma-then-write": async (o) => (o.sql("pragma defer_foreign_keys = on"), o.sql("insert into room values (5)"), await sleep(5), o.sql("insert into seat values (9)")),
   // storage.transaction().
   transaction: async (o) => (await o.storage.transaction(async (txn) => (await txn.put("k", 1), o.sql(LATE))), log.push("went on"), await sleep(5), log.push("still there")),
   "transaction-then-pay": async (o) => (await o.storage.transaction(async () => o.sql(LATE)), await fetch(`${o.env.PAYMENTS_URL}/charge`)),
+  "transaction-pays-late": (o) => o.storage.transaction(async () => { o.sql(LATE); void ticks().then(() => pay(o)); }),
   "transaction-pays": (o) => o.storage.transaction(async () => (o.sql(LATE), void pay(o))),
   "transaction-pays-then-put": (o) => o.storage.transaction(async () => (o.sql(LATE), void pay(o), await o.storage.put("k", 1))),
   // Other code's request, sent while the transaction waits for a timer. `sync()` doesn't let it out then.
