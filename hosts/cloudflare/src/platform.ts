@@ -99,6 +99,7 @@ import {
   type WriteLog,
   endTurn,
   gateOpen,
+  inCallback,
   makeState,
   newTurn,
   takeOp,
@@ -306,9 +307,10 @@ interface DoNode extends SocketOwner {
   readonly lost: Array<readonly [number, number]>;
   /**
    * Messages the output gate holds: each waits for write `w`, and if `untilQuiet`, for the object's
-   * code to wait. `turns`: how many turns ended since it was sent.
+   * code to wait. `turns`: how many turns ended since it was sent. `behind`: a reply sent while a
+   * callback ran, which it waits for.
    */
-  held: { readonly m: Message; readonly w: number; readonly reply: boolean; readonly failed: boolean; readonly untilQuiet: boolean; readonly rpc: boolean; turns: number }[];
+  held: { readonly m: Message; readonly w: number; readonly reply: boolean; readonly failed: boolean; readonly untilQuiet: boolean; readonly rpc: boolean; readonly behind: boolean; turns: number }[];
   /** Connections of RPC calls the object hasn't answered. */
   readonly calls: Set<string>;
   kick: () => void;
@@ -1330,7 +1332,7 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   /**
    * An object's outgoing message, through its output gate. As in workerd, a reply also waits for
-   * `blockConcurrencyWhile`: if it fails, the caller gets that error. An error the handler threw
+   * `blockConcurrencyWhile` and `transaction`: if that resets the object, the caller gets the error. An error the handler threw
    * (`failed`) doesn't wait for that. An RPC call's answer waits no longer than a request does.
    */
   private doSend(t: Trial, d: DoNode, m: Message, failed = false): void {
@@ -1342,7 +1344,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     // The code that runs on can still fail the object, or what it wrote: until it waits, nothing leaves.
     const untilQuiet = reply || failed || rpc || (gated && m.kind !== "reset");
     // What follows a held reply, such as its body, waits with it.
-    if (untilQuiet || (gated && pending > 0) || d.held.some((h) => h.m.conn === m.conn)) d.held.push({ m, w: pending, reply, failed, untilQuiet, rpc, turns: 0 });
+    if (untilQuiet || (gated && pending > 0) || d.held.some((h) => h.m.conn === m.conn)) d.held.push({ m, w: pending, reply, failed, untilQuiet, rpc, behind: reply && inCallback(d.gate), turns: 0 });
     else t.out.push(m);
   }
 
@@ -1354,7 +1356,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const waiting = new Set<string>();
     const held = d.held.splice(0);
     for (const h of held) {
-      const blocked = h.reply && d.gate.blocks > 0 && !(h.w > 0 && h.turns > 1);
+      const blocked = h.behind ? inCallback(d.gate) : h.reply && d.gate.blocks > 0 && !(h.w > 0 && h.turns > 1);
       if (h.w <= d.writes.confirmed && !blocked && (!h.untilQuiet || this.leaves(d, h, state)) && !waiting.has(h.m.conn)) t.out.push(h.m);
       else {
         d.held.push(h);

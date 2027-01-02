@@ -111,12 +111,15 @@ const slowStream = () =>
     },
   });
 
-function slowCallback(o: Rooms, how: string): void {
+function slowCallback(o: Rooms, via: string, how: string): void {
   const callback = async () => {
-    await sleep(8);
-    if (how === "throws") throw new Error("the callback's");
+    if (how !== "syncs") await sleep(8);
+    else await o.storage.sync();
+    if (how === "throws" || how === "syncs") throw new Error("the callback's");
+    if (how === "breaks") o.sql(LATE);
+    if (how === "aborts") o.state.abort("mine");
   };
-  o.state.blockConcurrencyWhile(callback).catch(() => {});
+  (via === "bcw" ? o.state.blockConcurrencyWhile(callback) : o.storage.transaction(callback)).catch(() => {});
 }
 
 type Case = (o: Rooms, req: Request) => unknown;
@@ -777,14 +780,25 @@ const CASES: Record<string, Case> = {
       },
     ]),
   ),
-  // What a handler gives while a callback of blockConcurrencyWhile runs, which then ends or throws.
+  // What a handler gives while a callback of blockConcurrencyWhile or transaction runs.
   ...Object.fromEntries(
-    ["ends", "throws"].flatMap((how) => [
-      [`reply-bcw-${how}`, (o: Rooms) => (slowCallback(o, how), "reply")],
-      [`stream-bcw-${how}`, (o: Rooms) => (slowCallback(o, how), new Response(slowStream()))],
-      [`socket-bcw-${how}`, (o: Rooms, req: Request) => (slowCallback(o, how), CASES.socket!(o, req))],
-      [`error-bcw-${how}`, (o: Rooms) => (slowCallback(o, how), Promise.reject(new Error("the handler's")))],
-    ]),
+    ["bcw", "transaction"].flatMap((via) =>
+      ["ends", "throws", "syncs", "breaks", "aborts"].flatMap((how) =>
+        ["", "-put", "-sql"].flatMap((write) => {
+          const start = (o: Rooms) => {
+            if (write === "-put") void o.storage.put("k", 5);
+            if (write === "-sql") o.sql("insert or replace into room values (5)");
+            slowCallback(o, via, how);
+          };
+          return [
+            [`reply-${via}-${how}${write}`, (o: Rooms) => (start(o), "reply")],
+            [`stream-${via}-${how}${write}`, (o: Rooms) => (start(o), new Response(slowStream()))],
+            [`socket-${via}-${how}${write}`, (o: Rooms, req: Request) => (start(o), CASES.socket!(o, req))],
+            [`error-${via}-${how}${write}`, (o: Rooms) => (start(o), Promise.reject(new Error("the handler's")))],
+          ];
+        }),
+      ),
+    ),
   ),
   // SQL that would end the turn.
   ...Object.fromEntries(

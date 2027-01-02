@@ -137,6 +137,11 @@ export function gateOpen(g: InputGate): boolean {
   return g.storage === 0 && g.blocks === 0 && g.transactions === 0;
 }
 
+/** Whether a callback of `blockConcurrencyWhile` or `transaction` runs, or waits to. */
+export function inCallback(g: InputGate): boolean {
+  return g.blocks > 0 || g.transactions > 0;
+}
+
 /**
  * Write ids for the output gate: every write a storage operation makes gets the next `issued`
  * id, and `confirmed` is the last one completed (operations complete in order). Writes inside

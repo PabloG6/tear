@@ -474,7 +474,7 @@ describe("blockConcurrencyWhile", () => {
   });
 
   for (const object of ["a", "plain"]) {
-    test(`holds a reply while its callback runs, but not the handler's own error (object ${object})`, async () => {
+    test(`holds a reply while its callback or a transaction's runs, but not the handler's own error (object ${object})`, async () => {
       // Whether the answer is there before the callback ends, and the answer.
       const answer = async (name: string) => {
         const c = name.startsWith("socket") ? rig.wsOpen(`/${name}?object=${object}`) : rig.send(`/${name}?object=${object}`, "GET");
@@ -488,14 +488,21 @@ describe("blockConcurrencyWhile", () => {
         await step();
         return [early, rig.response(c)?.text ?? rig.frames(c).join(" ")];
       };
-      expect(await answer("reply-bcw-ends")).toEqual([false, '"reply"']);
-      expect(await answer("stream-bcw-ends")).toEqual([false, "response chunk chunk end"]);
-      expect(await answer("socket-bcw-ends")).toEqual([false, "ws-accept"]);
-      expect(await answer("error-bcw-ends")).toEqual([true, "the handler's"]);
-      expect(await answer("reply-bcw-throws")).toEqual([false, "the callback's"]);
-      expect(await answer("stream-bcw-throws")).toEqual([false, "the callback's"]);
-      expect(await answer("socket-bcw-throws")).toEqual([false, "the callback's"]);
-      expect(await answer("error-bcw-throws")).toEqual([true, "the handler's"]);
+      // As measured on workerd. A transaction that throws leaves the object as it was.
+      const answers = { reply: '"reply"', stream: "response chunk chunk end", socket: "ws-accept" };
+      for (const via of ["bcw", "transaction"]) {
+        for (const how of ["ends", "throws", "syncs", "aborts", ...(object === "plain" ? [] : ["breaks"])]) {
+          const error = how === "aborts" ? "mine" : how === "breaks" ? (via === "bcw" ? RESET : "internal error") : how !== "ends" && via === "bcw" && "the callback's";
+          for (const write of object === "plain" ? ["", "-put"] : ["", "-put", "-sql"]) {
+            for (const [kind, text] of Object.entries(answers)) {
+              const name = `${kind}-${via}-${how}${write}`;
+              expect([name, ...(await answer(name))]).toEqual([name, how === "syncs", error || text]);
+            }
+            const name = `error-${via}-${how}${write}`;
+            expect([name, ...(await answer(name))]).toEqual([name, true, "the handler's"]);
+          }
+        }
+      }
     });
   }
 
